@@ -1,0 +1,254 @@
+{
+  "generated_at": "2026-10-28T12:00:00Z",
+  "providers": {
+    "vercel": {
+      "endpoint": "https://ai-gateway.vercel.sh/v1/models",
+      "fetched_at": "2026-10-28T12:00:00Z",
+      "catalog_sha256": "0d08c4c0c818a1d4e1690a107a0b0fee33fabadd3b93798bd1d75f7d443b59ef",
+      "models": {
+        "deepseek/deepseek-v4.1-flash-1017": {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "type": "language",
+          "tags": [
+            "tool-use",
+            "reasoning",
+            "chat"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "temperature",
+            "top_p",
+            "max_tokens"
+          ],
+          "reasoning_options": [
+            {
+              "type": "effort",
+              "values": [
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "max"
+              ]
+            },
+            {
+              "type": "budget_tokens",
+              "min": 1024,
+              "max": 32768
+            }
+          ],
+          "context_window": 1048576,
+          "pricing": {
+            "input": 0.14,
+            "output": 0.28
+          }
+        },
+        "google/gemini-4-argon": {
+          "id": "google/gemini-4-argon",
+          "type": "language",
+          "tags": [
+            "tool-use",
+            "reasoning"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "temperature",
+            "max_tokens"
+          ],
+          "reasoning_options": [
+            {
+              "type": "effort",
+              "values": [
+                "low",
+                "medium",
+                "high"
+              ]
+            }
+          ],
+          "context_window": 1000000
+        },
+        "anthropic/claude-haiku-5.5": {
+          "id": "anthropic/claude-haiku-5.5",
+          "type": "language",
+          "tags": [
+            "tool-use",
+            "reasoning"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "max_tokens"
+          ],
+          "reasoning_options": [
+            {
+              "type": "effort",
+              "values": [
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ]
+            }
+          ],
+          "context_window": 1000000
+        },
+        "openai/gpt-6-luna": {
+          "id": "openai/gpt-6-luna",
+          "type": "language",
+          "tags": [
+            "tool-use",
+            "reasoning"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "temperature",
+            "max_completion_tokens"
+          ],
+          "reasoning_options": [
+            {
+              "type": "effort",
+              "values": [
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "max"
+              ]
+            }
+          ],
+          "context_window": 1050000
+        }
+      }
+    },
+    "openrouter": {
+      "endpoint": "https://openrouter.ai/api/v1/models",
+      "fetched_at": "2026-10-28T12:00:00Z",
+      "catalog_sha256": "83b3fed1c5d16de3dd336668813a90d83d5514ecd60f7b92b57f7a4c183e4312",
+      "models": {
+        "deepseek/deepseek-v4.1-flash-1017": {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "canonical_slug": "deepseek/deepseek-v4.1-flash-1017",
+          "name": "DeepSeek V4.1 Flash",
+          "architecture": {
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ]
+          },
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "reasoning"
+          ],
+          "reasoning": {
+            "supported_efforts": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ]
+          },
+          "context_length": 1048576,
+          "expiration_date": null
+        },
+        "google/gemini-4-argon": {
+          "id": "google/gemini-4-argon",
+          "canonical_slug": "google/gemini-4-argon",
+          "name": "Gemini 4 Argon",
+          "architecture": {
+            "input_modalities": [
+              "text",
+              "image"
+            ],
+            "output_modalities": [
+              "text"
+            ]
+          },
+          "supported_parameters": [
+            "tools",
+            "temperature",
+            "max_tokens",
+            "reasoning"
+          ],
+          "reasoning": {
+            "supported_efforts": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "context_length": 1048576,
+          "expiration_date": null
+        },
+        "anthropic/claude-haiku-5.5": {
+          "id": "anthropic/claude-haiku-5.5",
+          "canonical_slug": "anthropic/claude-haiku-5.5",
+          "name": "Claude Haiku 5.5",
+          "architecture": {
+            "input_modalities": [
+              "text",
+              "image"
+            ],
+            "output_modalities": [
+              "text"
+            ]
+          },
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "max_tokens",
+            "reasoning"
+          ],
+          "reasoning": {
+            "supported_efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          },
+          "context_length": 1000000,
+          "expiration_date": null
+        },
+        "openai/gpt-6-luna": {
+          "id": "openai/gpt-6-luna",
+          "canonical_slug": "openai/gpt-6-luna",
+          "name": "GPT-6 Luna",
+          "architecture": {
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ]
+          },
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "temperature",
+            "reasoning"
+          ],
+          "reasoning": {
+            "supported_efforts": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "max"
+            ]
+          },
+          "context_length": 1050000,
+          "expiration_date": null
+        }
+      }
+    }
+  }
+}

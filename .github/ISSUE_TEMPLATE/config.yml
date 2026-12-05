@@ -1,0 +1,13 @@
+# © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the repository root.
+# https://ayode.institute
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/ayode-institute/blesbok/security/policy
+    about: Please report vulnerabilities privately, never in a public issue.
+  - name: Code of conduct concern
+    url: https://github.com/ayode-institute/blesbok/blob/main/CODE_OF_CONDUCT.md
+    about: Report conduct concerns privately to support@ayode.institute.

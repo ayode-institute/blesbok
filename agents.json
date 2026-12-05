@@ -1,0 +1,69 @@
+{
+  "providers": {
+    "vercel": {
+      "api": "chat-completions",
+      "base_url": "https://ai-gateway.vercel.sh/v1",
+      "api_key_env": "AI_GATEWAY_API_KEY",
+      "models": {
+        "default": {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "context_window_tokens": 1048576,
+          "parameters": {
+            "reasoning": {
+              "effort": "max"
+            }
+          }
+        },
+        "claude-haiku-high": {
+          "id": "anthropic/claude-haiku-5.5",
+          "context_window_tokens": 1000000,
+          "parameters": {
+            "reasoning": {
+              "effort": "high"
+            }
+          }
+        }
+      }
+    },
+    "openrouter": {
+      "api": "chat-completions",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "models": {
+        "default": {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "context_window_tokens": 1048576,
+          "parameters": {
+            "reasoning": {
+              "effort": "max"
+            }
+          }
+        },
+        "claude-haiku-high": {
+          "id": "anthropic/claude-haiku-5.5",
+          "context_window_tokens": 1000000,
+          "parameters": {
+            "reasoning": {
+              "effort": "high"
+            }
+          }
+        }
+      }
+    }
+  },
+  "agents": {
+    "assistant": {
+      "selection": "preferred",
+      "choices": [
+        {
+          "provider": "vercel",
+          "model": "default"
+        },
+        {
+          "provider": "openrouter",
+          "model": "default"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "role": "assistant",
+  "sources": [
+    {
+      "id": "project",
+      "root": "."
+    }
+  ],
+  "entrypoints": [
+    "role"
+  ],
+  "order": [
+    "role",
+    "working"
+  ],
+  "files": [
+    {
+      "id": "role",
+      "source": "project",
+      "path": "role.md",
+      "sha256": "e89ac5dc0f48950f8d85e22f300ec424b7114e2070b020bd7064cecf4603dcdd"
+    },
+    {
+      "id": "working",
+      "source": "project",
+      "path": "guides/working.md",
+      "sha256": "92d21bc3681343aeb4ad9f562f73d2bf2f40f5cd560ba20b03c56f1d987cd3a7"
+    }
+  ],
+  "references": [
+    {
+      "from": "role",
+      "to": "working"
+    }
+  ]
+}

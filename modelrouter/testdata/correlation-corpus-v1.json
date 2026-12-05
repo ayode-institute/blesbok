@@ -1,0 +1,67 @@
+[
+  {
+    "name": "review",
+    "input": "{\"version\":1,\"mode\":\"review\",\"reviewId\":\"review-a\",\"segmentId\":\"segment-a\",\"callerRequestId\":\"call-a\"}",
+    "expected": "valid"
+  },
+  {
+    "name": "unattributed",
+    "input": "{\"version\":1,\"mode\":\"unattributed\",\"reason\":\"ordinary non-review client\"}",
+    "expected": "valid"
+  },
+  {
+    "name": "missing-reviewId",
+    "input": "{\"version\":1,\"mode\":\"review\",\"segmentId\":\"segment-a\",\"callerRequestId\":\"call-a\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "missing-segmentId",
+    "input": "{\"version\":1,\"mode\":\"review\",\"reviewId\":\"review-a\",\"callerRequestId\":\"call-a\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "missing-callerRequestId",
+    "input": "{\"version\":1,\"mode\":\"review\",\"reviewId\":\"review-a\",\"segmentId\":\"segment-a\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "partial-unattributed",
+    "input": "{\"version\":1,\"mode\":\"unattributed\",\"reason\":\"ordinary non-review client\",\"reviewId\":\"review-a\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "unexplained-unattributed",
+    "input": "{\"version\":1,\"mode\":\"unattributed\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "path-identity",
+    "input": "{\"version\":1,\"mode\":\"review\",\"reviewId\":\"../review-a\",\"segmentId\":\"segment-a\",\"callerRequestId\":\"call-a\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "unsupported-version",
+    "input": "{\"version\":2,\"mode\":\"review\",\"reviewId\":\"review-a\",\"segmentId\":\"segment-a\",\"callerRequestId\":\"call-a\"}",
+    "expected": "unsupported"
+  },
+  {
+    "name": "case-alias",
+    "input": "{\"version\":1,\"mode\":\"review\",\"segmentId\":\"segment-a\",\"callerRequestId\":\"call-a\",\"ReviewId\":\"review-a\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "unknown-field",
+    "input": "{\"version\":1,\"mode\":\"review\",\"reviewId\":\"review-a\",\"segmentId\":\"segment-a\",\"callerRequestId\":\"call-a\",\"unexpected\":\"value\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "duplicate-key",
+    "input": "{\"version\":1,\"version\":1,\"mode\":\"unattributed\",\"reason\":\"ordinary\"}",
+    "expected": "invalid"
+  },
+  {
+    "name": "trailing-value",
+    "input": "{\"version\": 1, \"mode\": \"review\", \"reviewId\": \"review-a\", \"segmentId\": \"segment-a\", \"callerRequestId\": \"call-a\"} {}",
+    "expected": "invalid"
+  }
+]

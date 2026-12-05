@@ -1,0 +1,12 @@
+/bin/
+/.build/
+/.state/
+/dist/
+*.test
+coverage.out
+.env
+.env.*
+
+# Local agent/review artifacts; never published.
+.artifacts/
+.integration-*/

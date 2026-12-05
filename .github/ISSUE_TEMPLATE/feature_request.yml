@@ -1,0 +1,39 @@
+# © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the repository root.
+# https://ayode.institute
+name: Feature request
+description: Propose a capability this project does not provide today
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you unable to do today, and why does it matter?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: The interface or behavior you would like, and how you would use it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you tried, or other designs you rejected.
+    validations:
+      required: false
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and compatibility
+      description: >
+        Anything this would change for existing users, and whether it belongs in
+        this project or in the client that needs it.
+    validations:
+      required: false

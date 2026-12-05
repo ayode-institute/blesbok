@@ -1,0 +1,818 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# Blesbok
+
+Blesbok is a local, authenticated model-routing gateway written in Go. It routes
+OpenAI-compatible chat-completion requests through configured Vercel AI Gateway
+and OpenRouter profiles, with ordered or randomized selection, provider cooldowns,
+and fallback before a response has committed to the client.
+
+![A blesbok on Highveld grassland in the Free State, South Africa](https://upload.wikimedia.org/wikipedia/commons/thumb/3/3b/Blesbok_%28Damaliscus_pygargus_phillipsi%29_male_..._%2854272001343%29.jpg/960px-Blesbok_%28Damaliscus_pygargus_phillipsi%29_male_..._%2854272001343%29.jpg)
+
+*A blesbok (Damaliscus pygargus phillipsi) on Highveld grassland in the Free State, South Africa — the species is endemic to that country. Photograph: Bernard DUPONT, CC BY-SA 2.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Blesbok_%28Damaliscus_pygargus_phillipsi%29_male_..._%2854272001343%29.jpg).*
+
+Blesbok is an independent project built with the Go standard library.
+Linux is the supported platform.
+
+## Contents
+
+- [Install](#install)
+- [Build and test](#build-and-test)
+- [Configure](#configure)
+- [Validate and run](#validate-and-run)
+- [Progress and time limits](#progress-and-time-limits)
+- [Prompt cache](#prompt-cache)
+- [Run storage and directory structure](#run-storage-and-directory-structure)
+- [Library](#library)
+- [Shared review correlation (prototype, #7817)](#shared-review-correlation-prototype-7817)
+- [Status and versioning](#status-and-versioning)
+- [License](#license)
+
+## Install
+
+With Linux, Git, and Go 1.26.3 or newer installed:
+
+```sh
+git clone https://github.com/ayode-institute/blesbok.git
+cd blesbok
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+`install.sh` clones `https://github.com/ayode-institute/sassaby.git`, runs its
+installer (including FUSE prerequisites), tests and builds Blesbok, and installs
+`blesbok`, `validate-models`, and `sassaby` into `~/.local/bin`. Sassaby's installer
+may request sudo for system packages. Nothing is mounted or started automatically.
+Licenses are installed under `~/.local/share/blesbok/licenses`.
+
+Use `./install.sh --dry-run` to preview or `./install.sh --check` to check the
+installed prerequisites, including accessible `/dev/fuse`. `BLESBOK_BIN_DIR`
+changes the destination; `BLESBOK_SASSABY_REF` selects a Sassaby revision (default
+`main`; use a reviewed commit for reproducible installation).
+`BLESBOK_SASSABY_SOURCE` explicitly supplies an existing local Sassaby checkout
+instead of cloning. Public repositories are the default installation source.
+
+## Build and test
+
+Install Go 1.26.3 or newer, then run:
+
+```sh
+go test ./...
+go test -race ./...
+go vet ./...
+./scripts/test-install.sh
+./scripts/build.sh
+```
+
+The build produces `bin/blesbok` and `bin/validate-models`, stamped with their Git
+revision and build date, alongside `bin/LICENSE`. Tests use local fake HTTP
+providers and do not require credentials or paid inference. The filesystem tests
+need a writable, disk-backed home directory; HTTP tests need loopback sockets.
+To exercise a real temporary Sassaby mount and replay (unmounted by the test), run
+`SASSABY_TEST_BINARY="$(command -v sassaby)" go test ./runstore -run TestSassabyMountIntegration -v`.
+
+## Configure
+
+`agents.json` is an illustrative two-provider configuration with one role,
+`assistant`. Its model IDs and context windows come from historical test fixtures;
+update them against your providers' current catalogs before live use. Model names
+in tests are regression data, not availability promises.
+
+Each provider declares `api`, `base_url`, `api_key_env`, and named `models`.
+Each referenced model needs an exact `id`, positive `context_window_tokens`, and
+optional request `parameters`. Each role declares `selection` (`preferred` or
+`random`) and a nonempty ordered list of provider/model `choices`. Role names are
+application-defined.
+
+Supply credentials through the environment variables named by the configuration:
+
+```sh
+export AI_GATEWAY_API_KEY='your-vercel-key'
+export OPENROUTER_API_KEY='your-openrouter-key'
+export MODELROUTER_AUTH_TOKEN="$(openssl rand -hex 32)"
+export MODELROUTER_NO_SERVICE_BROKER=1
+```
+
+The optional OpenCode credential broker remains available when
+`MODELROUTER_NO_SERVICE_BROKER` is unset. It reads the service registration at
+`OPENCODE_SOURCE_REGISTRATION`, or `${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json`.
+An OpenCode service is not needed for environment-only use.
+
+## Validate and run
+
+Mount the structured store as described in [Run storage](#run-storage-and-directory-structure),
+then validate the exact configuration against live provider catalogs and launch:
+
+```sh
+./bin/validate-models -config agents.json -report .build/model-validation-report.json
+./bin/blesbok -config agents.json -listen 127.0.0.1:8080 \
+  -report .build/model-validation-report.json \
+  --instructions examples/instructions/manifest.json
+```
+
+In normal mode the gateway refuses missing, failed, or mismatched validation
+reports. Changing configuration requires a new report. Local offline validation is available using
+`-offline -snapshot <catalog-snapshot.json>`; an offline report also requires
+`MODEL_CATALOG_MODE=offline` at launch and is refused in CI. This explicit local
+launch override bypasses report binding entirely; use it only for local testing. The captured snapshot
+under `modelrouter/testdata` is for regression tests, not current catalog evidence.
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $MODELROUTER_AUTH_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"assistant/default","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+The gateway also exposes `/v1/models`, `/v1/progress/<scope>` and `/healthz`. It binds to loopback and
+requires a bearer token of at least 16 characters. Run `./bin/blesbok -help` for
+ready-file publication, parent-process supervision, tracing, and attribution flags.
+
+### Run attribution
+
+A run is attributed at launch, per request, or both:
+
+```sh
+# launch-scoped: this process serves one issue for its whole life
+./bin/blesbok ... -attribution-issue 42 -attribution-entry-point run_pr_review \
+  -attribution-work-path fleet-a/train-7/car-3
+
+# per-request: the caller names the headers the gateway should read
+./bin/blesbok ... \
+  -attribution-header issue=X-Run-Issue \
+  -attribution-header entry-point=X-Run-Entry-Point \
+  -attribution-header work-path=X-Run-Work-Path \
+  -attribution-header run=X-Run-Id
+```
+
+The gateway names no attribution header of its own. `-attribution-header` is
+repeatable and maps each slot (`issue`, `entry-point`, `work-path`, `run`) to a
+header the caller sends; declare all four or none, because a partial mapping
+would leave a slot silently unread, and with none declared no request header is
+read at all. A header the gateway itself sets cannot be claimed. A per-request
+value overrides the launch-scoped one, and a request that carries context but no
+issue falls back to what the launcher declared.
+
+The work path is the caller's position in its own hierarchy — recorded as
+provenance, never interpreted here: one to eight `/`-separated levels, each
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, 512 bytes in all.
+
+Resolve a configured role without calling an inference provider:
+
+```sh
+./bin/blesbok -config agents.json -resolve-choice -role assistant -format json
+```
+
+`MODELROUTER_*` names and the `modelrouter/role/profile` resolver namespace are
+retained for client compatibility. The standalone executable is named `blesbok`.
+
+## Progress and time limits
+
+Before the first content or tool-call delta commits a stream, the gateway allows
+15 minutes without new reasoning. Distinct nonempty reasoning text renews this
+inactivity window; duplicate frames, role/usage metadata and heartbeats do not.
+Reasoning remains buffered until commitment, so it never changes fallback safety.
+The audit wrapper preserves streaming flushes, so transport heartbeats reach
+the client while provider content is still buffered. A failed flush aborts the
+response, immediately cancels upstream work, forbids fallback to another provider,
+and retains its error record. Worker containment carries the abort
+back to the HTTP handler; an undelivered terminal frame is never recorded as
+`stream_error_frame`. Ordinary downstream write errors are also carried back
+with their original cause; their terminal frame is recorded as undelivered,
+without another write attempt or provider replay.
+When the underlying writer does not support flushing, optional `Flush` is a
+no-op and no `client_flush` failure is recorded. `FlushError` preserves
+`http.ErrNotSupported` for callers that inspect capability errors; actual flush
+failures still abort the response and remain recorded.
+
+Transport silence (60 seconds), heartbeat-only traffic (3 minutes), the 16 MiB
+pre-content buffer and caller cancellation remain independently bounded.
+The streaming transport-idle budget counts only time spent waiting for upstream
+reads. Parsing, checked audit persistence, and downstream writes do not consume
+that budget. The built-in audit decorator reports its underlying read boundary
+through `SetReadWaitObserver(func(bool))`, configured before reading; custom
+decorators that buffer or persist inside `Read` must report that same boundary
+to exclude their local work. This never credits local work as model progress.
+The heartbeat ceiling remains a wall-clock bound during local work, with at most
+one final idle interval after heartbeat resets stop. Buffered completion frames
+cannot override an expired watchdog.
+Caller cancellation, explicit total deadlines, byte limits, heartbeat controls,
+and durable-capture failures retain their existing authority.
+`modelrouter.Timeouts.NoContentProgress` configures the inactivity interval.
+`TotalCallDeadline` is an optional per-attempt hard cap; its default is zero.
+Streamed responses separately enforce `Timeouts.StreamBody`, default 64 MiB of
+upstream wire bytes per attempt, including SSE framing and reasoning. Zero uses
+that finite default; negative or overflow-unsafe values are rejected. This byte
+bound applies even while content continues, and is passed into the audit reader
+before its first read, limiting oversized frames and read-ahead as well. One
+extra byte detects overflow; captured provider bytes never exceed limit + 1.
+Capture metadata and encoded storage have additional bounded overhead, so this
+is a response-byte bound rather than an exact disk quota. The effective value
+is recorded as `stream_body_bytes` in the deadlines record.
+Crossing the bound records `response_body_limit`. Before content, the existing
+bounded fallback may run; after content, the attempt is a partial stream, the
+provider is closed, and committed output is never replayed or marked complete.
+Within the byte budget, distinct progress may continue without a time ceiling.
+Non-streaming success bodies and provider error bodies also enforce `IdleChunk`
+while reading: arriving bytes renew the idle window, and a stalled body is
+closed so the normal fallback policy can continue. Audited response buffering
+reports underlying byte-arrival timestamps through `LastReadProgress()` so
+redaction can retain complete bodies without hiding activity from this watchdog.
+A positive explicit cap still terminates the attempt even while progress continues.
+
+## Prompt cache
+
+Providers that support prompt caching charge a cache hit far less than a full
+re-prefill, and a long review conversation — a stable prefix that only grows —
+is the ideal shape for one. Anthropic caching is OPT-IN: without an explicit
+`cache_control` breakpoint nothing is cached at all.
+
+The gateway emits at most ONE breakpoint, at the end of the conversation prefix,
+so the NEXT turn can be served from the provider's cache. It walks back from the
+newest message to the most recent one that can carry a breakpoint without
+changing meaning, and it NEVER rewrites a `tool` message: a tool result's string
+content is part of the tool protocol, and in a tool loop the newest message is
+usually exactly that. A message that already carries a caller-supplied
+`cache_control` is left untouched.
+
+Emission is gated on the resolved API model id (prefix `anthropic/`), not on the
+provider id, because one gateway can front both Anthropic and non-Anthropic
+models. `BLESBOK_PROMPT_CACHE=off` (also `0`, `false`, `no`) disables emission
+without a rebuild; it exists because this is a request-shape change against a
+third-party route.
+
+Provider-reported cache and generation counts are recorded on the attempt:
+
+| field | meaning |
+|---|---|
+| `prompt_tokens_cached_reported` | prompt tokens the provider served from cache |
+| `prompt_tokens_cache_write_reported` | prompt tokens written into the cache |
+| `completion_tokens_reported` | generated tokens |
+| `reasoning_tokens_reported` | the reasoning share of the generated tokens |
+
+Each is paired with a `_measured` flag: a provider-reported ZERO is a measured
+zero, while a frame that carries no count leaves the value unmeasured. Cache
+WRITES are kept apart from hits on purpose — a miss that populates the cache is
+still billed at full price, so counting writes as hits would report savings that
+did not happen. The declared budget share behind the prompt limit is recorded as
+`deadlines.context_budget_fraction`.
+
+Because a count at zero is omitted from the row, an addressable read of it
+returns NOTHING for a measured zero and for an unreported count alike. Read the
+flag beside it to tell them apart: `<count>_measured` present with `<count>`
+absent is a provider-reported zero; both absent is nothing reported. A provider
+that answers without a usage frame reports nothing at all, so a NON-STREAMING
+attempt is always in the unmeasured state — its zero is a placeholder, never a
+measurement. That is a gap in the router, not a property of the provider: a
+non-streaming completion carries its counts in the response body, which this path
+does not parse. Tracked in issue #8180.
+
+Each provider attempt is also written to a RUN-LEVEL `@modelrouter` table — one
+`<run>/@modelrouter` file, one JSONL row per attempt — so a field is addressable
+directly rather than only through a journal offset:
+
+```bash
+cat '@modelrouter[_last].deadlines.context_budget_fraction'
+# a zero count is omitted from the row: read the flag first to tell a measured
+# zero from a count the provider never reported
+cat '@modelrouter[_last].prompt_tokens_cached_reported_measured'
+cat '@modelrouter[_last].prompt_tokens_cached_reported'
+cat  @modelrouter._count
+cat '@modelrouter[_first]'
+```
+
+It is an OWNED TABLE, not a projection collection: it holds the records
+themselves rather than capture-event references, so it is exempt from the
+projection's canonical encoding (which accepts only integer JSON numbers) and from the
+decode-on-verify a collection write performs. Selection follows JSONL file
+order; Sassaby appends a `{"_metadata":…}` trailer to every snapshot, and a
+selector read carries it after the value.
+
+The journal row and its `@events` capture-event are still written, so the raw
+capture and its digest chain are unchanged — the table is an additional,
+addressable view. Replay rebuilds it from the journal rows, and a checked
+destination repairs it if it differs. The raw provider bytes are never embedded:
+they are captured per frame as content-addressed payloads and referenced, so the
+table cannot grow into the per-file byte bound.
+
+A record whose marshalled size exceeds 2 MiB is journalled as a
+`{"large_record": <payload descriptor>, "encoding": "json", "correlation": …}`
+reference instead of inline, and the table row carries that same reference. Such a
+row has none of the attempt fields of its own; resolve `large_record` with
+`runstore.ReadPayload`, which verifies the descriptor's byte count and aggregate
+SHA-256. This is a backstop in the shared writer, not a shape these rows take: the
+attempt record is a fixed field set whose only free-text member (`error.message`)
+is already bounded, and the largest recorded row measured on a live review mount
+was 2,129 bytes.
+
+A caller can set `X-Blesbok-Progress-Scope` to a unique runtime identifier
+(16–128 ASCII letters, digits, underscores or hyphens). Authenticated
+`GET /v1/progress/<scope>` returns only `version: 1`, `key`, `sequence` and
+`active`. Distinct nonempty reasoning, answer text and tool-argument text advance
+this sequence, including answer generation after stream commitment. Duplicate
+frames, whitespace, tool names/IDs and other metadata do not. Reasoning and
+answer/tool text have separate fingerprint domains. Activity alone does not
+advance the sequence. An unknown
+scope returns zero counters without allocating state. Scopes cannot change roles,
+are bounded to 64 per gateway, and inactive scopes expire after one hour when a
+new request is admitted. Each scope retains up to 100,000 unique fingerprints;
+beyond that bound no further progress is credited. Retries share deduplication.
+The scope header is not forwarded to providers. This counter API exposes no prompt
+or generated text. Each advancement is also recorded in the existing `@progress`
+Sassaby collection, joining the counter to its scope for monitoring.
+
+## Run storage and directory structure
+
+Each run uses the configured agent role named by the required instructions
+manifest, validated against `agents.json`. There is no separate router ID or
+`--router-id` switch. Requests for another role are refused; launch another
+process for that role.
+
+Both stores use the same relative run path:
+
+```text
+<host-name>/<utc-date>/<utc-time>-<pid>-<agent-role-name>/
+alpha-host/20261126/183605s001122Z-123-implementor/
+```
+
+The hostname comes from the operating system, and the PID is the gateway's process
+ID. Date and time are captured from one UTC instant at initialization. Dates use
+`YYYYMMDD`; times use `HHMMSSsffffffZ` with exactly six microsecond digits.
+`s` separates fractional seconds because `.` is reserved for Sassaby field
+references. Host and role names must start with an ASCII letter or digit and
+contain only ASCII letters, digits, hyphens, or underscores; incompatible names
+are refused without silently rewriting them. Use unique hostnames in a shared
+store, including across containers. Directory creation is exclusive: an existing
+path refuses initialization instead of overwriting evidence.
+
+The event/receipt `run` field contains this full relative path. The compatibility
+field `router` now equals the configured role. Historical alphabetic router/run
+journals remain retained in their original locations; new replay refuses their
+unsupported format without moving or rewriting them.
+Use an updated Sassaby build supporting `[A-Za-z0-9_-]+` directory components.
+Blesbok explicitly creates parent directories through the validated Sassaby mount
+before writing each collection, including during replay. It does not rely on
+implicit directory creation. Directory-creation failures are reported as projection
+failures; the raw journal remains available for recovery.
+
+State defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/blesbok`.
+`--state-root` overrides `BLESBOK_STATE_ROOT`. The raw root must be an absolute,
+persistent path: volatile filesystems and `.artifacts` directories are refused.
+`--trace-dir` is replaced by these per-run settings.
+
+Prepare the parallel structured store before starting the gateway. In a separate
+terminal, keep Sassaby running in the foreground:
+
+```sh
+root="${XDG_STATE_HOME:-$HOME/.local/state}/blesbok"
+mkdir -p "$root/sassaby" "$root/sassabystore"
+sassaby mount "$root/sassaby" --source "$root/sassabystore"
+```
+
+`--sassaby-root` may select another absolute Sassaby mount. A regular directory
+is never mistaken for a mounted structured store. The ordinary backing directory
+must be separate from the mount. Do not edit its files while mounted.
+
+```text
+<state-root>/
+├── raw/                              ordinary private files; recovery authority
+│   └── <host-name>/<utc-date>/
+│       └── <utc-time>-<pid>-<agent-role-name>/
+│           ├── .lock                 prevents replay of an active run
+│           ├── manifest.json         run/role/build/config identity and start time
+│           ├── projection-format.json  this build's projection format declaration
+│           ├── config.json           complete redacted routing configuration
+│           ├── console.log           readable copy of runtime console messages
+│           ├── instructions/         immutable initialization snapshot
+│           │   ├── manifest.json     resolved sources, hashes, order, references
+│           │   └── files/
+│           │       └── project/      source ID from the supplied manifest
+│           │           ├── role.md
+│           │           └── guides/working.md
+│           ├── journal/
+│           │   └── s<letters>.jsonl   ordered, fsynced event segments
+│           └── payload/
+│               └── psegments/
+│                   └── s<letters>.bin  append-only redacted payload segments
+├── sassaby/                          live FUSE mount: structured view
+│   └── <same-host>/<same-date>/
+│       └── <same-time>-<pid>-<role>/
+│           ├── @manifest             initialization identity event
+│           ├── @instructions         instruction snapshot event
+│           └── projection-v1/
+│               └── s<20-digit-first-sequence>/
+│                   ├── @events       compact external event references
+│                   ├── @requests     HTTP metadata and completion outcomes
+│                   ├── @payloads     references to raw payload inventory
+│                   ├── @streams      provider frame observations
+│                   ├── @progress     scoped semantic-progress counters
+│                   ├── @providers    routing and credential/cooldown decisions
+│                   └── @...          other collections present in this segment
+└── sassabystore/                     Sassaby-managed physical backing files
+    └── <same-host>/<same-date>/<same-time>-<pid>-<role>/...       virtual @name is backed by @name.jsonl
+```
+
+`@` files have no extension in the mount. Only collections with events exist;
+additional collections include `@attempts`, `@calls`, `@credentials`, `@attribution`,
+`@errors`, and `@requestids`. Every row has `version`,
+`router`, `run`, monotonically increasing `sequence`, UTC `time`, `collection`,
+and `data`. Sassaby adds its own metadata trailer when files are read. Sort by
+sequence, not directory listing order. Sequence order describes persistence;
+concurrent requests can interleave, and `req_id` correlates their records.
+
+Raw event envelopes retain version 1 and remain the complete evidence authority.
+Projected rows use Blesbok's own `schemaVersion: 1` record schema (`records`):
+an envelope of `kind`, `recordId`, `eventId`, `streamId`, `sequence`, `timestamp`
+and a digest, with exactly one payload — `gateway`, `model-call`,
+`provider-attempt` or `capture-event`. The schema names no other producer and
+carries no other client's vocabulary; each producer owns the rows it emits.
+`captureEvent.artifact` identifies the absolute raw journal path, byte offset,
+length and SHA-256 of the exact JSONL record, including its newline. `records.Verifier`
+checks that bounded range against an explicitly granted raw root. Full event
+bodies and transcripts never appear in Sassaby. Validated correlation remains
+inline; unrelated payload fields cannot introduce a review relationship. External
+paths are reference strings, not symlinks outside the mount. Retain raw files at
+their recorded location.
+
+Each raw journal segment is bounded near 4 MiB and at most 64 events. Projection
+version 1 packs independently into `projection-v1/s<20-digit-first-sequence>/`:
+at most 64 rows and 4 MiB minus 256 bytes, including every line feed. The reserve
+holds the checked Sassaby metadata trailer. Live projection replaces only the
+aggregate and changed collection. Global sequence numbers never reset.
+
+Admission uses a private, disposable on-disk entity index instead of a lifetime
+in-memory map: the log holds one compact fact per gateway, call and attempt, and
+only its offsets are resident, so memory does not scale with the rows a run
+wrote. The index has hard bounds (`records.IndexMaxEntries`, `records.IndexMaxBytes`)
+and returns a capacity error rather than growing past them. Candidate state is
+reserved before raw commitment and adopted only after projection succeeds.
+Actual storage failure remains an error. A projection outage poisons typed
+admission while raw diagnostics remain appendable with a visible projection
+error; those unprojected rows never advance the derived accepted state.
+
+`Replay` requires a destination with complete inventory, checked reads and checked
+writes. It walks the journal twice: the first pass validates every row, every
+lifecycle transition and every relationship and learns exactly which projections
+must exist; the destination is then compared in full before the second pass
+repairs missing collections. Nothing is written until the whole history and the
+whole destination agree. Conflicting or extra projections refuse before any
+repair. Repeated replay is idempotent.
+
+An owned table is DERIVED: replay republishes it from the journal rows and repairs
+a table that differs. The exemption that lets it differ without tripping the
+conflict check is scoped to tables this journal can actually derive, so an owned
+table whose collection never appears in the journal is an extra projection and is
+refused before any repair, exactly like any other. `ReplayToUnverifiedSink` is a separate
+write-only export: success validates raw input, not destination recovery.
+The CLI always uses verified replay against the mounted Sassaby namespace.
+Raw records larger than 2 MiB use `large_record` payload references. Each checked
+compact record is encoded once after raw commitment and retained only for its
+bounded live segment. Replay reconstructs and validates every record before
+writing any collection. Scratch indexes have no recovery authority and are rebuilt
+from raw evidence; no historical projection migration is performed.
+
+Version 2 payload descriptors have ordered `ranges` containing `file`, `offset`,
+`bytes` and SHA-256 of each exact range. `files` repeats the ordered path list for
+discovery; it must not be concatenated as whole files. Files are relative to the
+raw run directory. Concatenate the specified ranges and verify total `bytes` and
+aggregate `sha256`; `runstore.ReadPayload` performs these checks. Payload files
+under `payload/psegments/` append up to 4 MiB, so small stream fragments share
+files. Every range is fsynced before its descriptor may enter the journal. Later
+appends preserve earlier ranges; missing, incomplete, changed or escaping ranges
+are refused. Unreferenced bytes after a crash remain retained but are not reported
+as committed evidence. A damaged committed journal tail fails replay explicitly.
+New gateway `PayloadRef` values carry version 2 and the complete `ranges`, with no
+misleading legacy `file` pointing to a whole shared segment.
+
+New runs declare `projectionVersion: 1` in `projection-format.json`. Replay
+requires that exact marker and refuses a capture in any other format before
+writing projections. It neither migrates nor deletes old captures. Existing raw
+payload readers retain their whole-file descriptor interpretation; new writes
+use ranged descriptors. No base64 payload mirror is created.
+There is no payload logging truncation limit in the CLI durable recorder. The
+optional library's legacy file recorder retains its own existing limits unless
+an application supplies durable sinks.
+
+The journal preserves inbound requests (including malformed and unauthorized
+ones), HTTP headers with credential values removed, outbound provider requests,
+successful and failed provider response bodies, SSE frames, client output,
+routing attempts, timings, usage reported by providers, attribution, credential
+availability/source, cooldown changes, errors, runtime events, and startup
+snapshots. No retention deletion or sampling is enabled.
+
+Streaming client-output capture and its byte count describe bytes accepted by
+the response writer. Failed writes contribute only their accepted prefix. The CLI
+audit keeps pre-write bytes separately as `outgoing_attempt`; `outgoing` contains
+only the accepted prefix. A write error followed by a flush abort retains both
+causes, while cancellation keeps the original write failure. This
+does not prove remote receipt; write or flush failures remain in the call outcome.
+
+### Record sink
+
+An optional second output posts every committed journal line to an HTTP endpoint,
+so another process can receive this run's evidence without reading this host's
+disk:
+
+```sh
+./bin/blesbok -config agents.json ... \
+  -record-sink https://collector.example/records \
+  -record-sink-token-env COLLECTOR_TOKEN
+```
+
+Each post is one JSON body and must answer 2xx:
+
+```json
+{"version": 1,
+ "run": "<host>/<date>/<time>-<pid>-<role>",
+ "hostId": "…",
+ "events": "{\"hostId\": …, \"collection\": \"requests\", …}\n",
+ "bytes": 123,
+ "sha256": "…"}
+```
+
+`events` is the journal line exactly as committed and `sha256` covers it, so a
+receiver verifies what it stores rather than trusting it. The stream is blesbok's
+own record shape: a receiver learns what a row means from its `collection`, and
+this project names no other project in it. The bearer token is read from the named
+environment variable at post time; it is never a flag value.
+
+A sink failure neither fails the request nor stops the run: the raw journal
+remains authoritative, the gateway keeps serving, the first failure is logged
+once and reported, and the same lines can be delivered again later. Omitting
+`-record-sink` leaves a standalone gateway that needs no collector at all.
+
+### Permanent process identity
+
+Every run's raw `manifest.json` and referenced initialization event include:
+
+| Field | Meaning | Linux source |
+|---|---|---|
+| `pid` | Modelrouter process ID | `os.Getpid()` |
+| `ticksSinceBoot` | Process **start time** in clock ticks since boot, not current uptime | Field 22 of `/proc/<pid>/stat` |
+| `bootId` | Kernel boot identifier | `/proc/sys/kernel/random/boot_id` |
+
+These fields are captured at initialization for every run, including runs without
+issue attribution. Startup fails if the process identity cannot be read. They
+remain in the raw journal after shutdown. The shared `@manifest` record retains
+a verified reference across replay. Read `@manifest[0]["captureEvent"].artifact`
+through the Sassaby mount, then verify and read that raw range to obtain them.
+
+To verify a process on the recorded host, compare its current boot ID, then read
+that PID's start ticks and require an exact match. PID alone is insufficient
+because it can be reused. Use the same PID namespace as the modelrouter;
+containers can expose different PID namespaces. A matching identity identifies
+the process; inspect its `/proc` state to distinguish running/sleeping processes
+from zombies. Permission failures mean unknown, not proof that it has exited.
+
+### Live symlink capability verification
+
+An earlier temporary-mount check, before Sassaby adopted explicit directories,
+found that Sassaby refused creation of the
+proposed `live/<host>/<pid>-<role>` directory symlink with `EEXIST`. Its implicit
+missing-directory placeholders conflict with creating a link at that name, and
+the FUSE layer has no symlink-creation handler. Resolving existing backing-store
+links does not establish support for creating/removing live links through the
+mount. Automatic live-link management is not enabled; it requires a fresh
+capability check against the updated Sassaby implementation. No existing mount
+or archive was modified by the earlier test.
+
+### Instruction source and initialization snapshot
+
+Commit role instructions, referenced skills/guides, and their manifest in the
+application's own Git repository. Blesbok's generic example is
+`examples/instructions/manifest.json`; it references `role.md` and its working
+guide. Keep proprietary instructions in their owning private repository.
+
+The required `--instructions <manifest.json>` schema is version 1:
+
+- `role`: configured role this router will serve.
+- `sources`: unique lowercase `id`, `root` relative to the manifest or absolute,
+  and optional `revision` requiring an exact Git HEAD match. Snapshot metadata
+  records the actual Git revision and dirty status when Git is available.
+- `files`: unique `id`, source ID, relative `path`, and required SHA-256 of the
+  source bytes. The snapshot adds `stored_sha256` and `redacted`.
+- `entrypoints`: IDs of the initial role documents.
+- `references`: explicit `{ "from": "role", "to": "working" }` edges. Every
+  file must be reachable from an entrypoint; unknown targets are errors.
+- `order`: every file ID exactly once, declaring the intended loading order.
+
+The launcher must enumerate the **complete reference closure**, including guides
+referenced by skills and nested guides. Blesbok validates that declared graph; it
+does not infer dependencies from prose or execute instructions. Paths must remain
+inside their source root, including after symlink resolution. Missing files,
+hash mismatches, escaping paths, invalid graphs, or a mismatched requested Git
+revision refuse startup before listening.
+
+Initialization reads and hashes each file, redacts secrets, then publishes the
+complete snapshot before accepting requests. Later source edits do not alter it.
+A dirty source is allowed and explicitly recorded: the per-file hashes identify
+actual bytes even when a Git revision alone cannot. Do not edit or overwrite a
+run's snapshot. For changed instructions, start a new run; if the runtime changes
+instructions during an existing run, submit the full changed contents and hashes
+as a runtime event so the transition is preserved.
+
+A snapshot establishes **availability**, not proof that the runtime read a file.
+Blesbok does not inject these documents into prompts. The calling runtime must
+load the snapshotted instructions and report actual reads/order, tool calls and
+results, harness decisions, and other state that does not pass through the
+model gateway. Outbound provider payloads preserve the prompts actually sent.
+
+### Runtime events
+
+Post arbitrary versioned evidence to the same authenticated gateway:
+
+```sh
+curl http://127.0.0.1:8080/v1/run/events \
+  -H "Authorization: Bearer $MODELROUTER_AUTH_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"version":1,"event_id":"read-one","kind":"instruction_read","data":{"file_id":"working","sha256":"<stored hash>","order":2}}'
+```
+
+`version`, nonempty `event_id`, nonempty `kind`, and JSON `data` are required;
+`request_id` is optional. Kinds are application-defined, for example
+`instruction_read`, `instruction_update`, `tool_call`, `tool_result`, or
+`checkpoint`. A 202 response means the redacted event is durable in the raw
+journal and returns its router/run identity. Retrying can produce duplicates;
+consumers can deduplicate by the caller's stable `event_id`. Arbitrary data is
+stored as `data_json`, a complete JSON string, so external object keys cannot
+violate Sassaby's restricted key grammar.
+
+### Durability, secrets, and recovery
+
+Raw writes are synced before forwarding recorded requests/responses or
+acknowledging events. A raw persistence or redaction failure marks the run failed;
+further requests are refused and provider work is stopped at the next persistence
+boundary. Inspect stderr, correct the storage problem, and start a new run.
+Sassaby failures do not discard raw events: the raw journal remains authoritative.
+Projection failures are reported to stderr once per run. After stopping a run and
+restoring the mount, rebuild its structured projection:
+
+```sh
+blesbok replay --run-dir "$root/raw/<host-name>/<utc-date>/<utc-time>-<pid>-<agent-role-name>" \
+  --sassaby-root "$root/sassaby"
+```
+
+Payload evidence stays exclusively in raw storage. Version 2 `ranges` identify
+exact bytes in shared payload segments; the projection references the raw event
+containing that descriptor. Legacy `files`/`sassabyFiles` descriptors are still
+validated and readable through `ReadPayload`, but replay does not materialize
+payload bodies in Sassaby. Overlapping descriptors remain independently
+verifiable, including different ranges sharing the same segment filename.
+
+Replay validates journal sequence and identity, refuses an active run, and replaces
+structured segment files deterministically; replaying twice does not duplicate
+rows. An incomplete or corrupt journal is an error, never silently skipped.
+Keep both raw evidence and the Sassaby backing store in your backup policy.
+
+Raw means protocol evidence before analytical transformation, **after redaction**.
+Gateway/provider credential values, sensitive HTTP headers, and recognized secret
+fields are removed. Use `--redact-env NAME,OTHER_NAME` for additional known secret
+values, including secrets in instruction sources. Do not put credentials into
+prompts. Unknown secrets or secrets split across separate protocol events cannot
+be guaranteed detectable; keep all stores private and out of Git.
+
+Durability applies to data Blesbok observes and successfully syncs. It cannot
+recover upstream data never received, data lost in a crash before syncing, or
+external runtime actions never reported. Requests, non-streaming provider bodies,
+and individual SSE frames are buffered for complete redaction; unusually large
+inputs require corresponding memory. The durable capture and synchronous
+projection add I/O latency. SSE is forwarded frame by frame after persistence.
+Reconstruction supports analysis of captured inputs/outputs and decisions; it
+cannot guarantee deterministic reproduction of a remote model's answer.
+
+## Library
+
+Import `github.com/ayode-institute/blesbok/modelrouter` to use routing directly
+in a Go application, or launch the `blesbok` binary as an HTTP gateway.
+
+The importable packages are documented in full on pkg.go.dev:
+
+| Package | What it provides |
+|---|---|
+| [`modelrouter`](https://pkg.go.dev/github.com/ayode-institute/blesbok/modelrouter) | Routing, streaming guards, context/output budgets, cancellation, provider availability and cooldowns, credential resolution, catalog validation and diagnostics |
+| [`runstore`](https://pkg.go.dev/github.com/ayode-institute/blesbok/runstore) | The raw journal, redacted payload capture, checked replay and the structured projection |
+| [`durableroot`](https://pkg.go.dev/github.com/ayode-institute/blesbok/durableroot) | Persistent-path validation |
+
+Blesbok carries **no role set, and names no role of any client**. A role name is the
+client's definition, not the router's: the same library serves any application's
+taxonomy, and adding, renaming or removing a role never requires a library release.
+A client that checks its own role set does so where its taxonomy lives. Every role
+name in this repository's examples and tests (`router`, `orchestrator`, `planner`,
+`implementer`, `fixer`, `reviewer`) is illustrative vocabulary, chosen to prove the
+library is role-agnostic — never a real agent's name.
+
+## Status and versioning
+
+`v0.x`, pre-release. The gateway and the library are in use and the run journal's
+record format is versioned, but no compatibility promise is published yet: a
+breaking change may land in a minor release, and its commit message says so.
+
+Report problems against the current `main`. [SECURITY.md](SECURITY.md) states what
+is supported and how to report a vulnerability privately.
+
+## License
+
+MIT; see [LICENSE](LICENSE). Source headers carry the ĀYŌDÈ notice and
+`SPDX-License-Identifier: MIT`. Third-party notices are preserved in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). See
+[CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+
+The CLI audit transport honors the router's non-streaming success/error body
+budgets before buffering response bytes. The router communicates its limit via
+`SetReadLimit(int64)` when a transport body implements that optional interface.
+The audit wrapper retains at most the limit plus one overflow-detection byte;
+continuous provider progress does not bypass the byte bound. Within-limit bodies
+retain complete redaction and underlying-byte inactivity tracking.
+
+## Shared review correlation (prototype, #7817)
+
+An authenticated chat request may carry one `X-Klipspringer-Correlation` header.
+Its JSON uses the version-1 `Correlation` wire value this gateway carries:
+`mode: review` requires `reviewId`, `segmentId`, and `callerRequestId`.
+Blesbok validates it against its own schema before reading the body or contacting a
+provider. Duplicate values, unknown fields, invalid IDs, and future versions
+are rejected. An absent header is explicitly `unattributed` with reason
+`not-supplied`; no review relationship is guessed.
+
+Klipspringer owns the review and supplies these IDs on each request. Blesbok owns
+its call, fallback attempts, and terminal result: their diagnostic records keep
+the same correlation value and Blesbok request ID. The raw request journal retains
+a compact correlation row before dispatch. Correlation grants no authority and
+is not forwarded to the external provider. New capture rows use Blesbok's own
+record envelope, including correlation and verified raw references. The typed
+model-call/provider-attempt lifecycle is described below. Coordinator review
+publication and the joined recovery view remain separate delivery work.
+
+
+### Typed gateway and model-call lifecycle
+
+The instruction-bound server publishes schema-version-1 gateway, model-call and
+provider-attempt records before admitting provider work. Blesbok assigns each
+entity its own identifier. Requests preserve the authenticated correlation value;
+standalone traffic remains explicitly unattributed. Provider fallback produces a
+new attempt linked to its predecessor, and transport success is never a review
+verdict. Observed provider input counts are retained on attempts; other typed
+counts and call-level aggregates remain explicitly unknown. Complete provider
+usage evidence remains in the referenced raw capture.
+
+The existing private raw journal commits typed records before their compact
+Sassaby projection. Startup or admission refuses uncertain lifecycle publication;
+a failure after provider work returns a lifecycle error without replaying that
+work. Raw evidence remains for explicit replay. New typed publications refuse
+for the lifetime of that process. Reconciliation requires releasing the run lock
+after exit and explicitly replaying the retained journal; it does not resume the
+old process. A gateway with unresolved calls cannot declare successful shutdown. Ordinary diagnostic capture keeps its existing visible
+projection-gap behavior.
+
+Before response commitment, a lifecycle publication failure returns HTTP 500
+with code `lifecycle_publication_incomplete`, the constant message
+`model lifecycle publication incomplete`, and `X-Should-Retry: false`. Wrapped
+lifecycle failures receive the same classification. A committed response keeps
+its existing status and delivery semantics; provider work is never replayed.
+The existing checked error recorder uses the same category and optionally adds
+`lifecycle_failure` with the first failed publication's `stage`, safe `cause`,
+`gateway_id`, `record_id`, and original validated `correlation`. Later refused
+requests keep their own outer request/correlation fields and retain that original
+failure identity. Stage is the entity kind plus lifecycle state. Cause uses
+`record_` plus the schema's error class, named I/O/transport classes,
+or `unknown`; raw sink error text and paths are never copied. Existing provider
+failure details remain separate. A failed diagnostic write still increments the
+visible dropped-record counter; it cannot restore admission or change a failure
+into success. Projection capacity is governed by available storage and the bounded
+per-record, per-collection and per-attempt controls described above.
+
+Replay validates every typed transition and its contiguous writer sequence before
+publishing any collection. Lifecycle metadata uses the shared schema and cannot
+be supplied through generic capture admission. Metadata requiring redaction is
+refused before persistence so opaque identifiers cannot silently change. The
+lifecycle writer validates each transition and its bounded dependency closure
+through the shared replay contract; unrelated completed calls do not multiply
+per-write validation work. Typed lifecycle and compact diagnostic rows share
+the same continuous writer sequence without an aggregate lifetime quota. Each
+model call still has at most 64 attempts, and per-record, reference, payload and
+response-stream bounds remain enforced. A publication or storage failure stays
+visible and cannot be cleared by replay on an existing failed handle. Admission
+adds synchronous journal/projection work.
+
+Non-streaming HTTP calls remain active until client write and flush settle;
+short writes and flush failures cannot publish a successful model call. Direct
+library calls complete when their response is returned. Local context-budget
+refusals are recorded as refused attempts with no provider dispatch. Lifecycle
+timestamps never move backward within a gateway, even if the wall clock does.
+
+Set `SASSABY_TEST_BINARY` when running tests to exercise successful server startup
+on a disposable real mount. Missing-mount refusal is covered without FUSE.
+
+Projection references use the schema's opaque machine identity, while raw
+run directories retain their existing hostname/date/run layout. The source
+machine ID is never persisted. New capture envelopes retain the opaque host ID
+so replay preserves the originating host instead of substituting the machine
+performing replay. An envelope lacking this identity is refused by verification;
+its retained raw files are not rewritten or deleted.

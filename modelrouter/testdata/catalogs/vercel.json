@@ -1,0 +1,47 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "type": "language",
+      "tags": ["tool-use", "reasoning", "chat"],
+      "supported_parameters": ["tools", "tool_choice", "temperature", "top_p", "max_tokens"],
+      "reasoning_options": [
+        {"type": "effort", "values": ["minimal", "low", "medium", "high", "max"]},
+        {"type": "budget_tokens", "min": 1024, "max": 32768}
+      ],
+      "context_window": 1048576,
+      "pricing": {"input": 0.14, "output": 0.28}
+    },
+    {
+      "id": "google/gemini-4-argon",
+      "type": "language",
+      "tags": ["tool-use", "reasoning"],
+      "supported_parameters": ["tools", "tool_choice", "temperature", "max_tokens"],
+      "reasoning_options": [
+        {"type": "effort", "values": ["low", "medium", "high"]}
+      ],
+      "context_window": 1000000
+    },
+    {
+      "id": "anthropic/claude-haiku-5.5",
+      "type": "language",
+      "tags": ["tool-use", "reasoning"],
+      "supported_parameters": ["tools", "tool_choice", "max_tokens"],
+      "reasoning_options": [
+        {"type": "effort", "values": ["low", "medium", "high", "xhigh"]}
+      ],
+      "context_window": 1000000
+    },
+    {
+      "id": "openai/gpt-6-luna",
+      "type": "language",
+      "tags": ["tool-use", "reasoning"],
+      "supported_parameters": ["tools", "tool_choice", "temperature", "max_completion_tokens"],
+      "reasoning_options": [
+        {"type": "effort", "values": ["minimal", "low", "medium", "high", "max"]}
+      ],
+      "context_window": 1050000
+    }
+  ]
+}

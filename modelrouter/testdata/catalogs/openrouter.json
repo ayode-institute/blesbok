@@ -1,0 +1,56 @@
+{
+  "data": [
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "canonical_slug": "deepseek/deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash",
+      "architecture": {
+        "input_modalities": ["text"],
+        "output_modalities": ["text"]
+      },
+      "supported_parameters": ["tools", "tool_choice", "temperature", "top_p", "max_tokens", "reasoning"],
+      "reasoning": {"supported_efforts": ["low", "medium", "high", "max"]},
+      "context_length": 1048576,
+      "expiration_date": null
+    },
+    {
+      "id": "google/gemini-4-argon",
+      "canonical_slug": "google/gemini-4-argon",
+      "name": "Gemini 4 Argon",
+      "architecture": {
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"]
+      },
+      "supported_parameters": ["tools", "temperature", "max_tokens", "reasoning"],
+      "reasoning": {"supported_efforts": ["low", "medium", "high"]},
+      "context_length": 1048576,
+      "expiration_date": null
+    },
+    {
+      "id": "anthropic/claude-haiku-5.5",
+      "canonical_slug": "anthropic/claude-haiku-5.5",
+      "name": "Claude Haiku 5.5",
+      "architecture": {
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"]
+      },
+      "supported_parameters": ["tools", "tool_choice", "max_tokens", "reasoning"],
+      "reasoning": {"supported_efforts": ["low", "medium", "high", "xhigh"]},
+      "context_length": 1000000,
+      "expiration_date": null
+    },
+    {
+      "id": "openai/gpt-6-luna",
+      "canonical_slug": "openai/gpt-6-luna",
+      "name": "GPT-6 Luna",
+      "architecture": {
+        "input_modalities": ["text"],
+        "output_modalities": ["text"]
+      },
+      "supported_parameters": ["tools", "tool_choice", "temperature", "reasoning"],
+      "reasoning": {"supported_efforts": ["minimal", "low", "medium", "high", "max"]},
+      "context_length": 1050000,
+      "expiration_date": null
+    }
+  ]
+}
