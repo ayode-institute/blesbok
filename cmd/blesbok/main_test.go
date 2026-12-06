@@ -52,11 +52,22 @@ func durableTempDir(t *testing.T) string {
 	// and keep the fixture a SIBLING of <root> so a test never writes into the
 	// fleet's real agent-records tree.
 	root := durableroot.Resolve(os.Getenv)
-	if !root.Resolved() {
-		t.Fatalf("no durable fixture root: %s is unusable (%s); a positive gateway fixture needs a disk-backed root",
+	base := ""
+	if root.Resolved() {
+		base = filepath.Join(filepath.Dir(root.Path), "agent-records-test")
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		// XDG_STATE_HOME can be volatile in the environment this runs in: a supervised
+		// agent is given a tmpfs state area, so durableroot refuses it and there is no
+		// resolved root to borrow a base from. HOME is the one disk-backed location
+		// every environment has, and a positive fixture that cannot run is a false
+		// FAILURE — it cost a planning step a whole review cycle, and the finding
+		// against the plan was that the plan's own baseline claim was untrue.
+		base = filepath.Join(home, ".local", "state", "agent-records-test")
+	}
+	if base == "" {
+		t.Fatalf("no durable fixture root: %s is unusable (%s) and HOME names no directory; a positive gateway fixture needs a disk-backed root",
 			durableroot.EnvVar, root.Refusal)
 	}
-	base := filepath.Join(filepath.Dir(root.Path), "agent-records-test")
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		t.Fatalf("create durable temp base %s: %v", base, err)
 	}
