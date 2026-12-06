@@ -254,7 +254,13 @@ type AttemptRecord struct {
 	BytesWritten         int    `json:"bytes_written"`
 	UpstreamBytesWritten int    `json:"upstream_bytes_written,omitempty"`
 	Terminal             string `json:"terminal"`
-	FinishReason         string `json:"finish_reason,omitempty"`
+	// TerminalFrame is the provider's own terminal frame, when it sent one. It is
+	// absent for an attempt that ended before any frame, and its `source` says
+	// whether the ending was the upstream's or ours. Terminal above stays as the
+	// stream summary readers already use; this field answers the different question
+	// "did the provider end this turn, and how".
+	TerminalFrame *TerminalFrame `json:"terminal_frame,omitempty"`
+	FinishReason  string         `json:"finish_reason,omitempty"`
 	// PreContentLimitBytes is the hold-back limit actually in force for this
 	// attempt (read from configuration, not a duplicated logging constant) and
 	// PreContentBufferedBytes is what the hold-back actually held at its peak.

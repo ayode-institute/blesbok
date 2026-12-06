@@ -2800,6 +2800,16 @@ func attemptFailureKind(facts attemptFacts) string {
 	if facts.Origin != "" {
 		return facts.Origin
 	}
+	// A terminal frame the UPSTREAM sent is the cause, whatever the caller did
+	// afterwards. The measured incident: a provider ended a 25-minute turn with
+	// finish_reason "error", we forwarded those bytes verbatim, the client reacted
+	// by closing, and the record said `failure: partial_stream`, `terminal: none`,
+	// `error.kind: parent_canceled` — three fields concluding "our side walked away"
+	// about a provider failure. Checking the caller first is right only when the
+	// caller left first.
+	if facts.Stats != nil && facts.Stats.TerminalFrame != nil && facts.Stats.TerminalFrame.Kind == "error" {
+		return "provider_error"
+	}
 	switch {
 	case facts.ParentState.State == "canceled":
 		return "parent_canceled"
