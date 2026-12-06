@@ -273,8 +273,13 @@ type ErrorRecord struct {
 	// delivery from the per-call row. It is absent when no stream was measured
 	StreamTotals *StreamTotals `json:"stream_totals,omitempty"`
 	Terminal     string        `json:"terminal"`
-	FinishReason string        `json:"finish_reason,omitempty"`
-	Elapsed      string        `json:"elapsed,omitempty"`
+	// TerminalFrame is the provider's own terminal frame when it sent one: the kind
+	// it declared, whether the ending was the upstream's or ours, and its own
+	// identifiers. Terminal above is the stream summary; this answers "did the
+	// provider end this turn, and how".
+	TerminalFrame *TerminalFrame `json:"terminal_frame,omitempty"`
+	FinishReason  string         `json:"finish_reason,omitempty"`
+	Elapsed       string         `json:"elapsed,omitempty"`
 	// AttemptMessages is the bounded, redacted diagnostic detail of EVERY
 	// attempt, INDEX-ALIGNED with Providers (attempt_messages[i] belongs to
 	// providers_tried[i]). It exists because the category alone cannot
@@ -647,6 +652,7 @@ func BuildErrorRecord(err error, requestID string, statusCode int, elapsed time.
 		record.Heartbeats = stats.Heartbeats
 		record.BytesReceived = stats.BytesReceived
 		record.Terminal = stats.Terminal
+		record.TerminalFrame = stats.TerminalFrame
 		record.FinishReason = stats.FinishReason
 		record.PromptTokensReported = stats.PromptTokensReported
 		record.PromptTokensReportedMeasured = stats.PromptTokensReportedMeasured
@@ -805,6 +811,12 @@ type StreamStats struct {
 	UpstreamBytesWritten int
 	Terminal             string
 	FinishReason         string
+	// TerminalFrame is the terminal frame the UPSTREAM sent, if it sent one: the
+	// kind it declared, where it came from, and the provider's own identifiers.
+	// Terminal above is a summary of the STREAM and also carries our own synthetic
+	// ends (done, truncated), so it cannot answer "did the provider end this turn,
+	// and how". This one can.
+	TerminalFrame *TerminalFrame
 	// TransportHeartbeats is how many SSE COMMENT frames the GATEWAY emitted to
 	// the CALLER during this attempt's pre-content window. It is deliberately
 	// separate from Heartbeats above, which counts comments the UPSTREAM sent us:
@@ -1401,3 +1413,14 @@ func digestFull(value []byte) string {
 
 // Redact removes recognized secret patterns without applying a size cap.
 func Redact(data []byte) ([]byte, error) { clean, _, err := redactPayload(data); return clean, err }
+
+// TerminalFrame is one terminal frame as it arrived from the provider. `source`
+// distinguishes a frame we received from one we synthesized, because a reader that
+// cannot tell them apart concludes "our side walked away" about a provider failure.
+type TerminalFrame struct {
+	Kind     string `json:"kind"`
+	Source   string `json:"source"`
+	FrameID  string `json:"frameId,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+}

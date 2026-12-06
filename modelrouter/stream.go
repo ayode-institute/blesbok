@@ -786,7 +786,10 @@ func recordStreamFinish(stats *StreamStats, payload []byte) {
 		return
 	}
 	var chunk struct {
-		Choices []struct {
+		ID       string `json:"id"`
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		Choices  []struct {
 			FinishReason json.RawMessage `json:"finish_reason"`
 		} `json:"choices"`
 	}
@@ -801,6 +804,14 @@ func recordStreamFinish(stats *StreamStats, payload []byte) {
 		var reason string
 		if json.Unmarshal(trimmed, &reason) == nil && reason != "" {
 			stats.FinishReason = reason
+			// The frame that carried the reason IS the terminal frame, including the
+			// error frame a provider sends to end a turn it could not finish. Keeping
+			// it whole is what lets a reader tell a provider's own ending from our
+			// synthesized "truncated".
+			stats.TerminalFrame = &TerminalFrame{
+				Kind: reason, Source: "upstream",
+				FrameID: chunk.ID, Provider: chunk.Provider, Model: chunk.Model,
+			}
 		}
 	}
 }
