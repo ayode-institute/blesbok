@@ -730,3 +730,62 @@ func TestCheckIssueRefProvesTheLeafAddress(t *testing.T) {
 		}
 	}
 }
+
+// The ready row declares the collections this writer covers, while `covers` is
+// the umbrella's covered-issue list: only canonical issues other than its own,
+// with no duplicates. A single-issue ready row omits covers entirely.
+func TestReadyRowDistinguishesCollectionsFromCoveredIssues(t *testing.T) {
+	identity := RowIdentity{
+		Issue: "ayode-institute/blesbok#1", Run: "builder/router/1", Host: "builder",
+		Step: "planned-1", Instance: "instance-1", Agent: "agent-reviewer",
+	}
+	row := SessionReadyRow{
+		RowHeader: NewRowHeader(time.Now(), identity), Kind: "ready",
+		Leaf:        "/mount/blesbok/00/00/00/01/blesbok-00000001",
+		Collections: RowCoverNames(), LiveLink: true,
+		InstructionDigest: "digest", SassabyRoot: "/mount",
+	}
+	if err := row.Validate(); err != nil {
+		t.Fatalf("a single-issue ready row was refused: %v", err)
+	}
+	row.Covers = []string{"ayode-institute/blesbok#2", "ayode-institute/klipspringer#2"}
+	if err := row.Validate(); err != nil {
+		t.Fatalf("canonical covered issues were refused: %v", err)
+	}
+	for name, covers := range map[string][]string{
+		"bare project":  {"blesbok#2"},
+		"its own issue": {"ayode-institute/blesbok#1"},
+		"duplicate":     {"ayode-institute/blesbok#2", "ayode-institute/blesbok#2"},
+	} {
+		broken := row
+		broken.Covers = covers
+		if err := broken.Validate(); err == nil {
+			t.Fatalf("a ready row with %s covers was accepted", name)
+		}
+	}
+	row.Collections = []string{"provider"}
+	if err := row.Validate(); err == nil {
+		t.Fatal("a ready row that declared only one collection was accepted")
+	}
+}
+
+// The gateway does not own the agent tree, so the stop row omits the killed-tree
+// count until a launcher can report it; it never reports a false zero.
+func TestStopRowOmitsUnknownTreeCount(t *testing.T) {
+	identity := RowIdentity{
+		Issue: "ayode-institute/blesbok#1", Run: "builder/router/1", Host: "builder",
+		Step: "planned-1", Instance: "instance-1", Agent: "agent-reviewer",
+	}
+	row := SessionStopRow{
+		RowHeader: NewRowHeader(time.Now(), identity), Kind: "stop",
+		Reason: "shutdown", ExitCode: 0, WallMs: 1,
+	}
+	if err := row.Validate(); err != nil {
+		t.Fatalf("a stop row without a tree count was refused: %v", err)
+	}
+	negative := -1
+	row.TreeKilled = &negative
+	if err := row.Validate(); err == nil {
+		t.Fatal("a negative tree count was accepted")
+	}
+}

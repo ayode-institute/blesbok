@@ -663,7 +663,6 @@ type LivenessRow struct {
 	Model          *ModelRef        `json:"model,omitempty"`
 	IdleMs         int64            `json:"idleMs"`
 	LogFailures    int64            `json:"logFailures"`
-	LiveLink       bool             `json:"liveLink"`
 }
 
 // SessionReadyRow declares what this instance is and where it writes. Leaf and
@@ -671,13 +670,16 @@ type LivenessRow struct {
 // are validated at startup before this row can be built. The instance, agent,
 // step and canonical issue are in the header, which every row shares. PID is
 // present only when the launch knew it; a deferred launch states it in a later
-// bound row.
+// bound row. Covers is the umbrella's covered issues, supplied by the launcher;
+// a single-issue instance states none.
 type SessionReadyRow struct {
 	RowHeader
 	Kind              string   `json:"kind"`
 	PID               int      `json:"pid,omitempty"`
 	Leaf              string   `json:"leaf"`
-	Covers            []string `json:"covers"`
+	Collections       []string `json:"collections"`
+	Covers            []string `json:"covers,omitempty"`
+	LiveLink          bool     `json:"liveLink"`
 	LiveKey           string   `json:"liveKey,omitempty"`
 	InstructionDigest string   `json:"instructionDigest"`
 	EnvNames          []string `json:"envNames"`
@@ -698,7 +700,9 @@ type SessionBoundRow struct {
 }
 
 // SessionStopRow closes the session: how it ended, and how many writes were lost
-// while it ran.
+// while it ran. TreeKilled is the number of processes the launcher reports it
+// killed; the gateway does not own the agent tree, so it omits the count rather
+// than reporting a false one.
 type SessionStopRow struct {
 	RowHeader
 	Kind        string `json:"kind"`
@@ -706,7 +710,7 @@ type SessionStopRow struct {
 	Reason      string `json:"reason"`
 	ExitCode    int    `json:"exitCode"`
 	WallMs      int64  `json:"wallMs"`
-	TreeKilled  bool   `json:"treeKilled"`
+	TreeKilled  *int   `json:"treeKilled,omitempty"`
 	LogFailures int64  `json:"logFailures"`
 }
 
@@ -732,8 +736,9 @@ type SummaryRow struct {
 	Tokens        *TokenTotals `json:"tokens,omitempty"`
 }
 
-// RowCoverNames are the ready row's declared coverage: the four bare collection
-// names RecordRaw accepts, without the `@` the mount addresses them by.
+// RowCoverNames are the ready row's declared collections: the four bare
+// collection names RecordRaw accepts, without the `@` the mount addresses them
+// by. `covers` is a different member: the covered issues of an umbrella.
 func RowCoverNames() []string { return append([]string(nil), AgentLogCollections...) }
 
 // The declared state and verdict sets. They are closed on purpose: a verdict
@@ -849,13 +854,26 @@ func (row SessionReadyRow) Validate() error {
 	if err := checkAppendDestination(row.SassabyRoot, row.Leaf, "session"); err != nil {
 		return err
 	}
-	if len(row.Covers) != len(AgentLogCollections) {
-		return fmt.Errorf("%w: ready row covers %d collections", ErrAgentLogRow, len(row.Covers))
+	if len(row.Collections) != len(AgentLogCollections) {
+		return fmt.Errorf("%w: ready row declares %d collections", ErrAgentLogRow, len(row.Collections))
 	}
 	for index, name := range AgentLogCollections {
-		if row.Covers[index] != name {
-			return fmt.Errorf("%w: ready row covers %q where %q belongs", ErrAgentLogRow, row.Covers[index], name)
+		if row.Collections[index] != name {
+			return fmt.Errorf("%w: ready row declares %q where %q belongs", ErrAgentLogRow, row.Collections[index], name)
 		}
+	}
+	seen := map[string]bool{}
+	for _, cover := range row.Covers {
+		if cover == row.Issue {
+			return fmt.Errorf("%w: ready row covers its own issue %q", ErrAgentLogRow, cover)
+		}
+		if _, _, err := ParseIssueRef(cover); err != nil {
+			return err
+		}
+		if seen[cover] {
+			return fmt.Errorf("%w: ready row covers %q twice", ErrAgentLogRow, cover)
+		}
+		seen[cover] = true
 	}
 	return nil
 }
@@ -893,6 +911,9 @@ func (row SessionStopRow) Validate() error {
 	}
 	if row.WallMs < 0 || row.LogFailures < 0 {
 		return fmt.Errorf("%w: stop row has a negative count", ErrAgentLogRow)
+	}
+	if row.TreeKilled != nil && *row.TreeKilled < 0 {
+		return fmt.Errorf("%w: stop row has a negative tree count", ErrAgentLogRow)
 	}
 	return nil
 }

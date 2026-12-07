@@ -369,7 +369,8 @@ func (l *agentLog) ready() error {
 		Kind:              "ready",
 		PID:               l.pid,
 		Leaf:              l.leaf,
-		Covers:            runstore.RowCoverNames(),
+		Collections:       runstore.RowCoverNames(),
+		LiveLink:          l.liveLink,
 		LiveKey:           filepath.Base(l.link),
 		InstructionDigest: l.instruction,
 		EnvNames:          append([]string(nil), l.options.envNames...),
@@ -1062,7 +1063,6 @@ func (l *agentLog) Sample() error {
 		ToolArgChars: l.chars.ToolArgs, Frames: l.frames,
 		EndedToolCalls: l.endedToolCalls, Turns: l.turns,
 	}
-	live := l.liveLink
 	pid := l.pid
 	lastGrowth := l.lastGrowth
 	sessionID := l.sessionID
@@ -1090,7 +1090,6 @@ func (l *agentLog) Sample() error {
 		Model:          model,
 		IdleMs:         idle.Milliseconds(),
 		LogFailures:    l.failures.Load(),
-		LiveLink:       live,
 	}
 	if err := row.Validate(); err != nil {
 		l.recordFailure()
@@ -1325,7 +1324,6 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 			Reason:      reason,
 			ExitCode:    exitCode,
 			WallMs:      l.now().Sub(l.startedAt).Milliseconds(),
-			TreeKilled:  false,
 			LogFailures: l.failures.Load(),
 		}
 		if err := row.Validate(); err != nil {

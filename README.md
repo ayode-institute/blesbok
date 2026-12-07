@@ -638,13 +638,17 @@ read-modify-write fallback:
 | Collection | Rows |
 |---|---|
 | `@provider` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
-| `@liveness` | state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes, live-link state |
-| `@session` | `ready` (leaf, `sassabyRoot`, coverage, instruction digest, environment variable NAMES, and the pid when the launch supplied it), `bound` (the deferred pid, the native session id and the resolved model, as each becomes known), and `stop` (reason, exit code, wall time, lost writes) |
+| `@liveness` | state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes |
+| `@session` | `ready` (leaf, `sassabyRoot`, `collections`, `liveLink`, instruction digest, environment variable NAMES, and the pid when the launch supplied it), `bound` (the deferred pid, the native session id and the resolved model, as each becomes known), and `stop` (reason, exit code, wall time, lost writes, and the killed-tree count when the launcher reports it) |
 | `@summary` | the live totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, and cumulative tokens when reported |
 
 Every row opens with the same header: `v`, `ts` (RFC 3339 UTC), the canonical
 `issue`, the writer's `run` and `host`, and the instance's `step`, `instance` and
-`agent`. `run` and `host` name the writing run, not a second copy of the instance.
+`agent`. The ready row's `collections` names the four files this writer covers;
+`covers` is different — it is an umbrella's covered-issue list, supplied by the
+launcher, and a single-issue instance omits it. The gateway does not own the
+agent's process tree, so `treeKilled` is omitted from `stop` unless the launcher
+reports the count; the closing `@supervision` row states the teardown. `run` and `host` name the writing run, not a second copy of the instance.
 The leaf row adds `srcSeq` and `srcDigest`: the SHA-256 of the journal entry's
 `data` bytes exactly as committed.
 The invariant is therefore checkable from durable bytes alone — the leaf row cites

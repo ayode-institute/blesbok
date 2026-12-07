@@ -153,12 +153,19 @@ func TestAgentLogReadyRowDeclaresBothLocations(t *testing.T) {
 			t.Fatalf("%s is empty", name)
 		}
 	}
-	var covers []string
-	if err := json.Unmarshal(row["covers"], &covers); err != nil {
+	var collections []string
+	if err := json.Unmarshal(row["collections"], &collections); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(covers, ",") != "provider,liveness,session,summary" {
-		t.Fatalf("covers = %v", covers)
+	if strings.Join(collections, ",") != "provider,liveness,session,summary" {
+		t.Fatalf("collections = %v", collections)
+	}
+	// `covers` is the umbrella's covered-issue list, not the collection list.
+	if _, present := row["covers"]; present {
+		t.Fatalf("a single-issue ready row declared covers: %v", row["covers"])
+	}
+	if live := row["liveLink"]; string(live) != "true" {
+		t.Fatalf("ready liveLink = %s, want true", live)
 	}
 	// The journal holds the same row, marked: the leaf is a projection of the
 	// journal, and the run tree received nothing.
