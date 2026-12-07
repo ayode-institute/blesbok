@@ -669,16 +669,32 @@ type LivenessRow struct {
 // SessionReadyRow declares what this instance is and where it writes. Leaf and
 // SassabyRoot are the only path-shaped members any marked row may carry, and both
 // are validated at startup before this row can be built. The instance, agent,
-// step and canonical issue are in the header, which every row shares.
+// step and canonical issue are in the header, which every row shares. PID is
+// present only when the launch knew it; a deferred launch states it in a later
+// bound row.
 type SessionReadyRow struct {
 	RowHeader
 	Kind              string   `json:"kind"`
+	PID               int      `json:"pid,omitempty"`
 	Leaf              string   `json:"leaf"`
 	Covers            []string `json:"covers"`
 	LiveKey           string   `json:"liveKey,omitempty"`
 	InstructionDigest string   `json:"instructionDigest"`
 	EnvNames          []string `json:"envNames"`
 	SassabyRoot       string   `json:"sassabyRoot"`
+}
+
+// SessionBoundRow states a fact the ready row could not know: the deferred agent
+// pid, the native session id, or the resolved model. Rows are append-only, so a
+// later bound row restates every fact known at that instant; a reader takes the
+// newest row that carries the member it needs.
+type SessionBoundRow struct {
+	RowHeader
+	Kind      string    `json:"kind"`
+	LiveKey   string    `json:"liveKey,omitempty"`
+	PID       int       `json:"pid,omitempty"`
+	SessionID string    `json:"sessionId,omitempty"`
+	Model     *ModelRef `json:"model,omitempty"`
 }
 
 // SessionStopRow closes the session: how it ended, and how many writes were lost
@@ -824,6 +840,9 @@ func (row SessionReadyRow) Validate() error {
 	if row.Kind != "ready" {
 		return fmt.Errorf("%w: ready row kind %q", ErrAgentLogRow, row.Kind)
 	}
+	if row.PID < 0 {
+		return fmt.Errorf("%w: ready row has a negative pid", ErrAgentLogRow)
+	}
 	if row.InstructionDigest == "" {
 		return fmt.Errorf("%w: ready row is incomplete", ErrAgentLogRow)
 	}
@@ -837,6 +856,26 @@ func (row SessionReadyRow) Validate() error {
 		if row.Covers[index] != name {
 			return fmt.Errorf("%w: ready row covers %q where %q belongs", ErrAgentLogRow, row.Covers[index], name)
 		}
+	}
+	return nil
+}
+
+// Validate refuses a bound row that states nothing or names an incomplete model.
+func (row SessionBoundRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
+	if row.Kind != "bound" {
+		return fmt.Errorf("%w: bound row kind %q", ErrAgentLogRow, row.Kind)
+	}
+	if row.PID < 0 {
+		return fmt.Errorf("%w: bound row has a negative pid", ErrAgentLogRow)
+	}
+	if row.PID == 0 && row.SessionID == "" && row.Model == nil {
+		return fmt.Errorf("%w: bound row states no deferred fact", ErrAgentLogRow)
+	}
+	if row.Model != nil && (row.Model.Provider == "" || row.Model.Model == "") {
+		return fmt.Errorf("%w: bound row names an incomplete model", ErrAgentLogRow)
 	}
 	return nil
 }

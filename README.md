@@ -615,7 +615,12 @@ The declaration is accepted only with the control credential (which is not the
 gateway bearer token OpenCode holds) and only for a process that is a descendant
 of `-parent-pid`, with the declared start ticks and boot id matching
 `/proc/<pid>/stat` and the boot id. The identity is fixed once accepted: the same
-declaration is idempotent, a different pid is a conflict. The recorded identity,
+declaration is idempotent, a different pid is a conflict. Because the ready row
+was written before the pid existed, the declaration appends a `@session` row of
+kind `bound` carrying it; the same kind states the native session id when the
+first provider request names it and the resolved model when the first attempt
+reports it. Each bound row restates every fact known at that instant, so the
+newest one is the complete deferred identity. The recorded identity,
 not bare `/proc` existence, is what `@liveness` later uses for `alive`/`dead`, so
 a reused pid cannot be read as the same agent.
 
@@ -634,7 +639,7 @@ read-modify-write fallback:
 |---|---|
 | `@provider` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
 | `@liveness` | state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes, live-link state |
-| `@session` | `ready` (leaf, `sassabyRoot`, coverage, instruction digest, environment variable NAMES) and `stop` (reason, exit code, wall time, lost writes) |
+| `@session` | `ready` (leaf, `sassabyRoot`, coverage, instruction digest, environment variable NAMES, and the pid when the launch supplied it), `bound` (the deferred pid, the native session id and the resolved model, as each becomes known), and `stop` (reason, exit code, wall time, lost writes) |
 | `@summary` | the live totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, and cumulative tokens when reported |
 
 Every row opens with the same header: `v`, `ts` (RFC 3339 UTC), the canonical

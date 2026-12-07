@@ -367,6 +367,7 @@ func (l *agentLog) ready() error {
 	row := runstore.SessionReadyRow{
 		RowHeader:         l.header(l.now()),
 		Kind:              "ready",
+		PID:               l.pid,
 		Leaf:              l.leaf,
 		Covers:            runstore.RowCoverNames(),
 		LiveKey:           filepath.Base(l.link),
@@ -406,6 +407,41 @@ func (l *agentLog) emit(collection string, row any) error {
 	return nil
 }
 
+// boundRow states every deferred fact known at now, or nil when none is known.
+// A later row restates the earlier facts, so the newest bound row is the one a
+// reader needs.
+func (l *agentLog) boundRow(now time.Time) *runstore.SessionBoundRow {
+	l.mu.Lock()
+	pid, sessionID := l.pid, l.sessionID
+	var model *runstore.ModelRef
+	if l.model != nil {
+		value := *l.model
+		model = &value
+	}
+	l.mu.Unlock()
+	if pid == 0 && sessionID == "" && model == nil {
+		return nil
+	}
+	return &runstore.SessionBoundRow{
+		RowHeader: l.header(now), Kind: "bound", LiveKey: filepath.Base(l.link),
+		PID: pid, SessionID: sessionID, Model: model,
+	}
+}
+
+// publishBound appends the deferred facts that are known now. A failure is
+// counted, never fatal: the inference path must not stop for a log write.
+func (l *agentLog) publishBound(now time.Time) {
+	row := l.boundRow(now)
+	if row == nil {
+		return
+	}
+	if err := row.Validate(); err != nil {
+		l.recordFailure()
+		return
+	}
+	_ = l.emit("session", row)
+}
+
 // recordFailure counts one lost write. It never calls Store.Fail and never
 // returns anything a caller could treat as fatal.
 func (l *agentLog) recordFailure() {
@@ -426,15 +462,22 @@ func (l *agentLog) ObserveRequest(headers http.Header, body []byte) {
 	}
 	// The plugin and Klipspringer both name the session; either is the caller's
 	// own statement about which session this request belongs to.
+	changed := false
 	for _, name := range []string{"X-Klipspringer-Session-Id", "X-Opencode-Session-Id", "X-Opencode-Session"} {
 		value := strings.TrimSpace(headers.Get(name))
 		if value == "" || len(value) > 512 || !utf8.ValidString(value) {
 			continue
 		}
 		l.mu.Lock()
-		l.sessionID = value
+		if l.sessionID != value {
+			l.sessionID = value
+			changed = true
+		}
 		l.mu.Unlock()
 		break
+	}
+	if changed {
+		l.publishBound(l.now())
 	}
 	if snapshot, ok := messageSnapshot(body); ok {
 		l.mu.Lock()
@@ -726,8 +769,11 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	// @provider; @summary is the turn-level total.
 	completed := record.Outcome != "fallback" && record.Outcome != "cooldown_probed"
 	l.mu.Lock()
-	if record.Provider != "" || record.Model != "" {
-		l.model = &runstore.ModelRef{Provider: record.Provider, Model: record.Model, Effort: record.Effort}
+	modelChanged := false
+	if record.Provider != "" && record.Model != "" {
+		next := &runstore.ModelRef{Provider: record.Provider, Model: record.Model, Effort: record.Effort}
+		modelChanged = l.model == nil || *l.model != *next
+		l.model = next
 	}
 	l.modelCalls++
 	if completed {
@@ -771,6 +817,9 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	longestTurn, longestGap := l.longestTurn, l.longestGap
 	tokens := l.tokenTotalsLocked()
 	l.mu.Unlock()
+	if modelChanged {
+		l.publishBound(now)
+	}
 	if !completed {
 		return
 	}
@@ -899,15 +948,20 @@ func (l *agentLog) DeclareAgent(identity modelrouter.ProducerIdentity) error {
 		return err
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.declared {
-		if l.pid == identity.PID && l.pidTicks == identity.StartTicks && l.pidBoot == identity.BootID {
+		same := l.pid == identity.PID && l.pidTicks == identity.StartTicks && l.pidBoot == identity.BootID
+		declaredPID := l.pid
+		l.mu.Unlock()
+		if same {
 			return nil
 		}
-		return fmt.Errorf("%w: this instance already declared pid %d", ErrAgentConflict, l.pid)
+		return fmt.Errorf("%w: this instance already declared pid %d", ErrAgentConflict, declaredPID)
 	}
 	l.pid, l.pidTicks, l.pidBoot = identity.PID, identity.StartTicks, identity.BootID
 	l.declared = true
+	l.mu.Unlock()
+	// The ready row was written before the pid existed; this row states it.
+	l.publishBound(l.now())
 	return nil
 }
 

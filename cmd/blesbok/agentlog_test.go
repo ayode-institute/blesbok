@@ -136,6 +136,9 @@ func TestAgentLogReadyRowDeclaresBothLocations(t *testing.T) {
 	if issue := rowString(t, row, "issue"); issue != "ayode-institute/blesbok#1" {
 		t.Fatalf("issue = %q", issue)
 	}
+	if pid := rowInt(t, row, "pid"); pid != 4242 {
+		t.Fatalf("ready pid = %d, want the launch-supplied 4242", pid)
+	}
 	if step := rowString(t, row, "step"); step != "planned-13" {
 		t.Fatalf("step = %q", step)
 	}
@@ -753,6 +756,31 @@ func TestLivenessCarriesTheObservedSessionAndModel(t *testing.T) {
 	}
 	if model.Provider != "openrouter" || model.Model != "openai/gpt-6-luna" || model.Effort != "max" {
 		t.Fatalf("model = %+v", model)
+	}
+	var bound map[string]json.RawMessage
+	for _, sessionRow := range leafRows(t, log.leaf, "session") {
+		if rowString(t, sessionRow, "kind") == "bound" {
+			bound = sessionRow
+		}
+	}
+	if bound == nil {
+		t.Fatal("the deferred facts were not published as a bound row")
+	}
+	if pid := rowInt(t, bound, "pid"); pid != 4242 {
+		t.Fatalf("bound pid = %d", pid)
+	}
+	if session := rowString(t, bound, "sessionId"); session != "ses_fixture" {
+		t.Fatalf("bound sessionId = %q", session)
+	}
+	var boundModel struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+	}
+	if err := json.Unmarshal(bound["model"], &boundModel); err != nil {
+		t.Fatal(err)
+	}
+	if boundModel.Provider != "openrouter" || boundModel.Model != "openai/gpt-6-luna" {
+		t.Fatalf("bound model = %+v", boundModel)
 	}
 }
 

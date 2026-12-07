@@ -77,6 +77,19 @@ func TestDeferredAgentIdentityAcceptsOnlyTheLaunchersProcess(t *testing.T) {
 	if !log.Declared() || !log.processAlive() {
 		t.Fatal("the accepted agent is not the live declared process")
 	}
+	// The ready row could not know the deferred pid; the bound row states it.
+	var bound map[string]json.RawMessage
+	for _, row := range leafRows(t, log.leaf, "session") {
+		if rowString(t, row, "kind") == "bound" {
+			bound = row
+		}
+	}
+	if bound == nil {
+		t.Fatal("the declared pid was not published as a bound row")
+	}
+	if pid := rowInt(t, bound, "pid"); pid != int64(identity.PID) {
+		t.Fatalf("bound pid = %d, want %d", pid, identity.PID)
+	}
 	// Same identity is idempotent; a different one is a conflict.
 	if err := log.DeclareAgent(identity); err != nil {
 		t.Fatalf("the same declaration was not idempotent: %v", err)
