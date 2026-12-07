@@ -415,6 +415,12 @@ func TestReplayExcludesMarkedRowsAndRefusesAMissingMarker(t *testing.T) {
 
 // D7: one append, one row, one file. Two appends leave two lines and never a
 // second file.
+//
+// This is the PLAIN-DIRECTORY emulation, where a literal `@collection[_count]`
+// filename is all there is and O_APPEND is what makes a second write a second row.
+// The mount's own semantics — the selector is the append, and the directory entry
+// is the bare collection name — are proven in TestAgentLogOnRealMount (cmd/blesbok,
+// opt-in with SASSABY_TEST_BINARY).
 func TestAppendCollectionAppendsOneRowPerWrite(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "mount")
 	leaf := filepath.Join(root, "blesbok", "00", "00", "00", "01", "blesbok-00000001")

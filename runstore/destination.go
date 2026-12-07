@@ -67,6 +67,47 @@ func ownedTableCollection(relative string) string {
 	return strings.TrimPrefix(filepath.Base(relative), "@")
 }
 
+// mountedSassaby reports the mount's statfs and stat when path is a live Sassaby
+// FUSE mount, and says WHY it is not one otherwise. One implementation answers
+// "am I writing through Sassaby", so the projection destination, the agent-log
+// append and any caller that has to choose mount semantics cannot disagree.
+func mountedSassaby(mount string) (syscall.Statfs_t, os.FileInfo, error) {
+	canonical, err := filepath.EvalSymlinks(mount)
+	if err != nil || canonical != mount {
+		return syscall.Statfs_t{}, nil, errors.New("Sassaby mount symlink refused")
+	}
+	var fs syscall.Statfs_t
+	if err = syscall.Statfs(mount, &fs); err != nil {
+		return fs, nil, err
+	}
+	if uint64(fs.Type) != fuseSuperMagic {
+		return fs, nil, errors.New("Sassaby path is not mounted FUSE")
+	}
+	info, err := os.Stat(mount)
+	if err != nil {
+		return fs, nil, err
+	}
+	mountInfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return fs, nil, err
+	}
+	found := false
+	for _, line := range strings.Split(string(mountInfo), "\n") {
+		parts := strings.Split(line, " - ")
+		if len(parts) != 2 {
+			continue
+		}
+		left, right := strings.Fields(parts[0]), strings.Fields(parts[1])
+		if len(left) > 4 && len(right) > 1 && unescapeMount(left[4]) == mount && (strings.Contains(right[0], "sassaby") || right[1] == "sassaby") {
+			found = true
+		}
+	}
+	if !found {
+		return fs, nil, errors.New("mount is not identified as Sassaby")
+	}
+	return fs, info, nil
+}
+
 func (d *sassabyDestination) check(relative string) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -76,38 +117,9 @@ func (d *sassabyDestination) check(relative string) (string, error) {
 	if relative == "" || filepath.IsAbs(relative) || filepath.Clean(relative) != relative || relative == ".." || strings.HasPrefix(relative, "../") {
 		return "", errors.New("invalid projection path")
 	}
-	canonical, err := filepath.EvalSymlinks(d.mount)
-	if err != nil || canonical != d.mount {
-		return "", errors.New("Sassaby mount symlink refused")
-	}
-	var fs syscall.Statfs_t
-	if err = syscall.Statfs(d.mount, &fs); err != nil {
-		return "", err
-	}
-	if uint64(fs.Type) != fuseSuperMagic {
-		return "", errors.New("Sassaby path is not mounted FUSE")
-	}
-	info, err := os.Stat(d.mount)
+	fs, info, err := mountedSassaby(d.mount)
 	if err != nil {
 		return "", err
-	}
-	mountInfo, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return "", err
-	}
-	found := false
-	for _, line := range strings.Split(string(mountInfo), "\n") {
-		parts := strings.Split(line, " - ")
-		if len(parts) != 2 {
-			continue
-		}
-		left, right := strings.Fields(parts[0]), strings.Fields(parts[1])
-		if len(left) > 4 && len(right) > 1 && unescapeMount(left[4]) == d.mount && (strings.Contains(right[0], "sassaby") || right[1] == "sassaby") {
-			found = true
-		}
-	}
-	if !found {
-		return "", errors.New("mount is not identified as Sassaby")
 	}
 	if d.identity == nil {
 		d.identity = info
