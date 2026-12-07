@@ -63,7 +63,6 @@ type agentLogOptions struct {
 	issue        int64
 	instance     string
 	step         string
-	session      string
 	model        string
 	pid          int
 	idleTimeout  time.Duration
@@ -170,7 +169,6 @@ type agentLog struct {
 	lastGrowth time.Time
 	startedAt  time.Time
 	turns      int
-	verdict    string
 	// progressSource reads the gateway scope's own content sequence: the row
 	// reports what the registry measured instead of recomputing it.
 	progressSource func() uint64
@@ -216,7 +214,6 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		procRoot:    "/proc",
 		windows:     map[string]*deltaWindow{},
 		state:       "starting",
-		verdict:     "working",
 		startedAt:   time.Now(),
 		liveRoot:    filepath.Join(options.root, "_live"),
 		link:        filepath.Join(options.root, "_live", filepath.Base(options.leaf)),
@@ -313,9 +310,16 @@ func (l *agentLog) Failures() int64 { return l.failures.Load() }
 // ObserveFrame is the router's delta observer: one call per completed SSE event.
 func (l *agentLog) ObserveFrame(identity modelrouter.FrameIdentity, counts modelrouter.DeltaCounts) {
 	now := l.now()
+	// The gate is installed once, before the listener exists, but it is read here
+	// under the same lock it is written with: stream readers run concurrently with
+	// the cadences, and an unguarded field read is a race whatever the ordering
+	// happened to be in practice.
+	l.mu.Lock()
+	admit := l.admit
+	l.mu.Unlock()
 	admitted := true
-	if l.admit != nil {
-		admitted = l.admit(identity, counts)
+	if admit != nil {
+		admitted = admit(identity, counts)
 	}
 	l.mu.Lock()
 	// EVERY frame is a frame, including a repeat of one already counted: the audit
@@ -511,19 +515,26 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	}
 }
 
-// verdictNow reads the liveness verdict from the same rules the row publishes:
-// process liveness first, then silence.
-func (l *agentLog) verdictNow(now time.Time) string {
-	if !l.processAlive() {
+// verdictFor is the ONE liveness rule: process liveness first, then silence.
+// Both the row this file publishes and the summary row written at a turn boundary
+// ask it, so the two cannot disagree about the same instant.
+func verdictFor(alive bool, state string, idle, timeout time.Duration) string {
+	switch {
+	case !alive:
 		return "dead"
-	}
-	l.mu.Lock()
-	idle := now.Sub(l.lastGrowth)
-	l.mu.Unlock()
-	if idle >= l.options.idleTimeout {
+	case state == "idle" && idle >= timeout:
 		return "stalled"
 	}
 	return "working"
+}
+
+// verdictNow reads the verdict for the current instant.
+func (l *agentLog) verdictNow(now time.Time) string {
+	alive := l.processAlive()
+	l.mu.Lock()
+	state, idle := l.state, now.Sub(l.lastGrowth)
+	l.mu.Unlock()
+	return verdictFor(alive, state, idle, l.options.idleTimeout)
 }
 
 // processAlive reports whether the agent pid still exists. A /proc entry is the
@@ -557,13 +568,7 @@ func (l *agentLog) Sample() error {
 		}
 	}
 	l.state = state
-	verdict := "working"
-	if !alive {
-		verdict = "dead"
-	} else if state == "idle" && idle >= l.options.idleTimeout {
-		verdict = "stalled"
-	}
-	l.verdict = verdict
+	verdict := verdictFor(alive, state, idle, l.options.idleTimeout)
 	var sequence uint64
 	if l.progressSource != nil {
 		sequence = l.progressSource()
