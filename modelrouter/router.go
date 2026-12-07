@@ -773,11 +773,15 @@ type Router struct {
 	lifecycle         *GatewayLifecycle
 	decorateTransport func(http.RoundTripper) http.RoundTripper
 	observe           func(string, any)
-	cfg               *Config
-	timeouts          Timeouts
-	client            *http.Client
-	now               func() time.Time
-	rng               *lockedRand
+	// deltaObserver receives one call per completed SSE event, with that frame's
+	// identity and its classified counts. It is how an agent log accounts for
+	// provider output without the router knowing what an agent log is.
+	deltaObserver func(FrameIdentity, DeltaCounts)
+	cfg           *Config
+	timeouts      Timeouts
+	client        *http.Client
+	now           func() time.Time
+	rng           *lockedRand
 	// prices answers "what does this model cost at this provider right now" for
 	// the `price` selection mode. The default reads the provider catalogs over
 	// HTTP; a test or an operator may install another source.
@@ -1972,6 +1976,19 @@ func (r *Router) ExecuteStream(ctx context.Context, agent string, body map[strin
 		}
 		streamStats := &StreamStats{}
 		streamStats.progress, _ = ctx.Value(progressCallbackKey{}).(func([]byte))
+		streamStats.Delta = r.deltaObserver
+		if frames, _ := ctx.Value(progressFramesKey{}).(func(FrameIdentity, DeltaCounts)); frames != nil {
+			// The request's own scopes (the instance's, and the caller's when the
+			// header named one) observe every frame, in addition to whatever the
+			// gateway installed for its own accounting.
+			observer := r.deltaObserver
+			streamStats.Delta = func(identity FrameIdentity, counts DeltaCounts) {
+				frames(identity, counts)
+				if observer != nil {
+					observer(identity, counts)
+				}
+			}
+		}
 		attemptHeartbeats := egress.CommitState().Heartbeats
 		// Egress owns flushing and its failure state. A second flush outside
 		// that boundary could panic before the handler records the failure.
@@ -2982,4 +2999,11 @@ func WithTransportDecorator(wrap func(http.RoundTripper) http.RoundTripper) Rout
 // WithObserver records provider and credential state transitions without keys.
 func WithObserver(observe func(string, any)) RouterOption {
 	return func(r *Router) { r.observe = observe }
+}
+
+// WithDeltaObserver receives one call per completed SSE event: the frame's
+// identity and its classified counts. It is how an agent log accounts for
+// provider output without the router knowing what an agent log is.
+func WithDeltaObserver(observe func(FrameIdentity, DeltaCounts)) RouterOption {
+	return func(r *Router) { r.deltaObserver = observe }
 }

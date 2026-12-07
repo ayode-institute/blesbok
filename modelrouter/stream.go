@@ -417,6 +417,35 @@ func copyUpstreamStreamWithEgress(ctx context.Context, body io.Reader, w io.Writ
 	progress := newModelProgress()
 	sawDone := false
 	var heartbeatOnlySince time.Time
+	// One FRAME is one blank-line-terminated SSE event, which is the unit the
+	// audit's streams row already counts: `data:` may arrive split across several
+	// lines, so a counter that advanced per line would report frames the provider
+	// never sent and would classify one JSON document several times. The payload is
+	// therefore accumulated here and classified ONCE, at the terminator.
+	var frameOrdinal int
+	var eventBuffer []byte
+	pendingEvent := false
+	frameRequestID := RequestIDFromContext(ctx)
+	dispatchEvent := func(force bool) {
+		if !force && !pendingEvent {
+			return
+		}
+		frameOrdinal++
+		payload := eventBuffer
+		pendingEvent = false
+		eventBuffer = nil
+		if stats == nil || stats.Delta == nil {
+			return
+		}
+		counts, err := ClassifyDelta(payload)
+		if err != nil {
+			// An unreadable frame is still a frame: the identity gate has already
+			// been handed the ordinal, and a classifier error must not make the
+			// stream look like it delivered nothing.
+			return
+		}
+		stats.Delta(FrameIdentity{RequestID: frameRequestID, Ordinal: frameOrdinal}, counts)
+	}
 	for {
 		line, err := reader.ReadBytes('\n')
 		if idleExpired.Load() {
@@ -516,6 +545,21 @@ func copyUpstreamStreamWithEgress(ctx context.Context, body io.Reader, w io.Writ
 					stats.Terminal = "done"
 				}
 			}
+			// Frame accounting. A blank line TERMINATES an event, so that is the one
+			// place an ordinal is assigned; every non-blank line belongs to the event
+			// it precedes. A comment-only event is a frame with no payload, which is
+			// exactly the keep-alive case the liveness rule has to see.
+			if len(trimmed) == 0 {
+				dispatchEvent(true)
+			} else {
+				pendingEvent = true
+				if isData {
+					if len(eventBuffer) > 0 {
+						eventBuffer = append(eventBuffer, '\n')
+					}
+					eventBuffer = append(eventBuffer, payload...)
+				}
+			}
 			if progress.observe(payload) {
 				contentGate.recordProgress()
 				if stats != nil && stats.progress != nil {
@@ -568,6 +612,11 @@ func copyUpstreamStreamWithEgress(ctx context.Context, body io.Reader, w io.Writ
 					return written, writeErr
 				}
 				if sawDone {
+					// The [DONE] event's own terminator is never read (this return is
+					// the success path), so its frame is dispatched here: the audit's
+					// streams row counts the block, and the ordinal this attempt
+					// publishes must be the same ordinal.
+					dispatchEvent(false)
 					return written, nil
 				}
 			} else if sawDone {
@@ -601,6 +650,9 @@ func copyUpstreamStreamWithEgress(ctx context.Context, body io.Reader, w io.Writ
 			}
 		}
 		if err != nil {
+			// An event the transport cut off before its terminator is still a frame:
+			// the audit counts the block it read, so this side counts it too.
+			dispatchEvent(false)
 			if errors.Is(err, io.EOF) {
 				if !sawDone {
 					if stats != nil {
