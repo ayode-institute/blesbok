@@ -767,6 +767,11 @@ func TestReadyRowDistinguishesCollectionsFromCoveredIssues(t *testing.T) {
 	if err := row.Validate(); err == nil {
 		t.Fatal("a ready row that declared only one collection was accepted")
 	}
+	row.Collections = RowCoverNames()
+	row.ReadyFile = "state/ready.json"
+	if err := row.Validate(); err == nil {
+		t.Fatal("a relative ready file was accepted")
+	}
 }
 
 // The gateway does not own the agent tree, so the stop row omits the killed-tree

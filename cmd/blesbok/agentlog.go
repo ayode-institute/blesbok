@@ -83,6 +83,7 @@ type agentLogOptions struct {
 	controlToken string
 	idleTimeout  time.Duration
 	root         string // resolved Sassaby mount root
+	readyFile    string // the launcher's readiness document, for external supervisors
 	envNames     []string
 	instructions string
 }
@@ -130,6 +131,9 @@ func (o agentLogOptions) validate() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("agent-log mode is on (-agent-leaf) but %s %s required",
 			strings.Join(missing, ", "), plural(len(missing)))
+	}
+	if o.readyFile != "" && (!filepath.IsAbs(o.readyFile) || filepath.Clean(o.readyFile) != o.readyFile) {
+		return fmt.Errorf("-agent-ready-file %q must be a clean absolute path", o.readyFile)
 	}
 	if o.idleTimeout <= 0 {
 		return errors.New("-agent-idle-timeout must be greater than zero")
@@ -369,6 +373,7 @@ func (l *agentLog) ready() error {
 		Kind:              "ready",
 		PID:               l.pid,
 		Leaf:              l.leaf,
+		ReadyFile:         l.options.readyFile,
 		Collections:       runstore.RowCoverNames(),
 		LiveLink:          l.liveLink,
 		LiveKey:           filepath.Base(l.link),

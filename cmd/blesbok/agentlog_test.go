@@ -32,6 +32,7 @@ func agentLogFixture(t *testing.T) (agentLogOptions, *runstore.Store) {
 	if err := os.WriteFile(instructions, []byte(`{"version":1}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	readyFile := filepath.Join(t.TempDir(), "ready.json")
 	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +42,7 @@ func agentLogFixture(t *testing.T) (agentLogOptions, *runstore.Store) {
 		leaf: leaf, root: root, issue: 1, issueRef: "ayode-institute/blesbok#1",
 		instance: "instance-fixture", step: "planned-13",
 		agent: "agent-reviewer",
-		pid:   4242, idleTimeout: 20 * time.Minute, instructions: instructions,
+		pid:   4242, idleTimeout: 20 * time.Minute, instructions: instructions, readyFile: readyFile,
 		envNames: []string{"MODELROUTER_AUTH_TOKEN"},
 	}, store
 }
@@ -138,6 +139,9 @@ func TestAgentLogReadyRowDeclaresBothLocations(t *testing.T) {
 	}
 	if pid := rowInt(t, row, "pid"); pid != 4242 {
 		t.Fatalf("ready pid = %d, want the launch-supplied 4242", pid)
+	}
+	if readyFile := rowString(t, row, "readyFile"); readyFile != log.options.readyFile {
+		t.Fatalf("readyFile = %q, want %q", readyFile, log.options.readyFile)
 	}
 	if step := rowString(t, row, "step"); step != "planned-13" {
 		t.Fatalf("step = %q", step)

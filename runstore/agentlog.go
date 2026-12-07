@@ -677,6 +677,7 @@ type SessionReadyRow struct {
 	Kind              string   `json:"kind"`
 	PID               int      `json:"pid,omitempty"`
 	Leaf              string   `json:"leaf"`
+	ReadyFile         string   `json:"readyFile,omitempty"`
 	Collections       []string `json:"collections"`
 	Covers            []string `json:"covers,omitempty"`
 	LiveLink          bool     `json:"liveLink"`
@@ -847,6 +848,9 @@ func (row SessionReadyRow) Validate() error {
 	}
 	if row.PID < 0 {
 		return fmt.Errorf("%w: ready row has a negative pid", ErrAgentLogRow)
+	}
+	if row.ReadyFile != "" && (!filepath.IsAbs(row.ReadyFile) || filepath.Clean(row.ReadyFile) != row.ReadyFile) {
+		return fmt.Errorf("%w: ready file %q must be clean and absolute", ErrAgentLogRow, row.ReadyFile)
 	}
 	if row.InstructionDigest == "" {
 		return fmt.Errorf("%w: ready row is incomplete", ErrAgentLogRow)

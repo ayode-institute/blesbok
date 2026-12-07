@@ -109,6 +109,7 @@ func run(args []string) error {
 	// off state: a gateway that was not told which leaf it writes records no agent
 	// log rather than deriving one.
 	agentLeaf := flags.String("agent-leaf", "", "absolute issue leaf inside the Sassaby mount; enables agent-log mode")
+	agentReadyFile := flags.String("agent-ready-file", "", "absolute readiness document the launcher wrote for this instance (agent-log mode)")
 	agentIssue := flags.Int64("agent-issue", 0, "issue this agent instance serves (agent-log mode)")
 	agentIssueRef := flags.String("agent-issue-ref", "", "canonical issue this instance serves: owner/repository#number (agent-log mode)")
 	agentInstance := flags.String("agent-instance", "", "instance id of this agent (agent-log mode)")
@@ -157,7 +158,7 @@ func run(args []string) error {
 		return errors.New("-instructions <manifest.json> is required when serving")
 	}
 	agentLogs := agentLogOptions{
-		leaf: *agentLeaf, issue: *agentIssue, issueRef: *agentIssueRef,
+		leaf: *agentLeaf, issue: *agentIssue, issueRef: *agentIssueRef, readyFile: *agentReadyFile,
 		instance: *agentInstance, step: *agentStep,
 		agent: *agentRole, observer: *agentObserver,
 		pid: *agentPID, parentPID: *parentPID, idleTimeout: *agentIdle,
