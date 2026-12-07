@@ -187,7 +187,6 @@ func (s *Server) bindProgress(r *http.Request, role string) (*http.Request, func
 	}
 	if s.agentProgress != nil {
 		callbacks = append(callbacks, func(data []byte) { s.agentObserve(data) })
-		frames = append(frames, s.agentProgress.admit)
 	}
 	ctx := r.Context()
 	if len(callbacks) > 0 {
@@ -214,8 +213,8 @@ type agentProgressScope struct {
 	key      string
 }
 
-func (a *agentProgressScope) admit(identity FrameIdentity, counts DeltaCounts) {
-	a.registry.admit(a.key, identity, counts)
+func (a *agentProgressScope) admit(identity FrameIdentity, counts DeltaCounts) (ProgressSnapshot, bool) {
+	return a.registry.admit(a.key, identity, counts)
 }
 
 // Snapshot is the instance's current counters.
@@ -233,6 +232,17 @@ func (s *Server) SetAgentLogScope(key, role string) error {
 	s.agentObserve = func(data []byte) { observe(data) }
 	s.agentFinish = finish
 	return nil
+}
+
+// AdmitFrame admits one completed frame to the instance's scope and reports
+// whether it is NEW. The agent log asks this gate rather than keeping a second
+// one, so a duplicate frame cannot count as work in one place and not the other.
+func (s *Server) AdmitFrame(identity FrameIdentity, counts DeltaCounts) bool {
+	if s.agentProgress == nil {
+		return true
+	}
+	_, admitted := s.agentProgress.admit(identity, counts)
+	return admitted
 }
 
 // AgentLogSnapshot is the instance's counters, zero when no scope is open.

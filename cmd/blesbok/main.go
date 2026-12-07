@@ -113,7 +113,6 @@ func run(args []string) error {
 	agentInstance := flags.String("agent-instance", "", "instance id of this agent (agent-log mode)")
 	agentPID := flags.Int("agent-pid", 0, "pid of the agent process this gateway serves (agent-log mode)")
 	agentStep := flags.String("agent-step", "", "route step this agent is executing (agent-log mode)")
-	agentSession := flags.String("agent-session", "", "optional session id of this agent (agent-log mode)")
 	agentModel := flags.String("agent-model", "", "optional provider/model label for this agent (agent-log mode)")
 	agentIdle := flags.Duration("agent-idle-timeout", agentLogDefaultIdleTimeout, "silence after which the instance is idle and its verdict stalled (agent-log mode)")
 	instructions := flags.String("instructions", "", "required instruction-bundle manifest (serve mode)")
@@ -156,7 +155,7 @@ func run(args []string) error {
 	}
 	agentLogs := agentLogOptions{
 		leaf: *agentLeaf, issue: *agentIssue, instance: *agentInstance, step: *agentStep,
-		session: *agentSession, model: *agentModel, pid: *agentPID, idleTimeout: *agentIdle,
+		model: *agentModel, pid: *agentPID, idleTimeout: *agentIdle,
 		instructions: *instructions,
 	}
 	if agentLogs.enabled() {
@@ -476,7 +475,7 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 			return err
 		}
 		defer server.CloseAgentLogScope()
-		agent.SetProgressSource(func() uint64 { return server.AgentLogSnapshot().Sequence })
+		agent.SetFrameGate(server.AdmitFrame, func() uint64 { return server.AgentLogSnapshot().Sequence })
 		go agent.run()
 	}
 	server.SetTrace(recorder)
