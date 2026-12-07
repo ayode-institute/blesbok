@@ -172,6 +172,23 @@ func formatTicks(ticks uint64) string {
 	return strconv.FormatUint(ticks, 10)
 }
 
+// The step is part of the launch identity. Blesbok refuses an agent-log launch
+// without it before the router or any writer exists, in both the immediate and
+// the deferred pid forms.
+func TestAgentLogLaunchRequiresAStep(t *testing.T) {
+	options, _ := agentLogFixture(t)
+	options.step = ""
+	if err := options.validate(); err == nil {
+		t.Fatal("an immediate agent-log launch without a step was accepted")
+	}
+	options.pid = 0
+	options.parentPID = os.Getpid()
+	options.controlToken = strings.Repeat("k", 32)
+	if err := options.validate(); err == nil {
+		t.Fatal("a deferred agent-log launch without a step was accepted")
+	}
+}
+
 // A deferred launch without a credential or a verifier root is refused before
 // any state exists.
 func TestDeferredAgentLaunchNeedsTokenAndParent(t *testing.T) {
