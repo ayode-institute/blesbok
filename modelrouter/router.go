@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -777,7 +778,11 @@ type Router struct {
 	client            *http.Client
 	now               func() time.Time
 	rng               *lockedRand
-	logf              func(RoutingEvent)
+	// prices answers "what does this model cost at this provider right now" for
+	// the `price` selection mode. The default reads the provider catalogs over
+	// HTTP; a test or an operator may install another source.
+	prices PriceSource
+	logf   func(RoutingEvent)
 	// attemptf receives the machine-readable per-attempt record for every
 	// attempt. It is fed from the SAME RoutingEvent the human log line is
 	// rendered from, so the structured artifact can never be poorer than the
@@ -841,6 +846,10 @@ func WithTimeouts(timeouts Timeouts) RouterOption { return func(r *Router) { r.t
 // WithClock overrides the clock used for cooldowns.
 func WithClock(now func() time.Time) RouterOption { return func(r *Router) { r.now = now } }
 
+// WithPriceSource installs the source the `price` selection mode reads. The
+// zero value is the HTTP catalog reader; a test supplies a fixed one.
+func WithPriceSource(source PriceSource) RouterOption { return func(r *Router) { r.prices = source } }
+
 // WithRandSource seeds the `random` selection mode deterministically.
 func WithRandSource(seed int64) RouterOption { return func(r *Router) { r.rng = newLockedRand(seed) } }
 
@@ -903,6 +912,7 @@ func WithTransportHeartbeat(interval time.Duration) RouterOption {
 func NewRouter(cfg *Config, options ...RouterOption) *Router {
 	router := &Router{
 		cfg: cfg, timeouts: DefaultTimeouts(), now: time.Now, rng: newLockedRand(time.Now().UnixNano()),
+		prices:    NewPriceCatalog(),
 		cooldowns: map[string]cooldownEntry{}, maxCooldown: 15 * time.Minute,
 		credentials: newCredentialBroker(false), sticky: map[string][]ResolvedProfile{},
 		build: BuildIdentity{Gateway: "modelrouter", BuildDate: "unknown", BuildRevision: "unknown", PID: os.Getpid()},
@@ -1087,6 +1097,13 @@ func (r *Router) callerCooldown(profile ResolvedProfile) (string, bool) {
 // loopback OpenCode service credential store; with the broker disabled (every
 // test) resolution is environment-only.
 func (r *Router) ResolveChoice(agent string) (ResolvedProfile, []SkippedChoice, error) {
+	return r.ResolveChoiceContext(context.Background(), agent)
+}
+
+// ResolveChoiceContext is ResolveChoice with a caller's deadline. Only the
+// `price` mode reaches the network — the provider catalogs — so the deadline
+// belongs to the caller that asked for a price-aware choice.
+func (r *Router) ResolveChoiceContext(ctx context.Context, agent string) (ResolvedProfile, []SkippedChoice, error) {
 	agentConfig, ok := r.cfg.Agents[agent]
 	if !ok {
 		return ResolvedProfile{}, nil, refuse("agent %q is not configured (configured: %s)", agent, strings.Join(r.cfg.Roles(), ", "))
@@ -1122,6 +1139,16 @@ func (r *Router) ResolveChoice(agent string) (ResolvedProfile, []SkippedChoice, 
 		// choice set is cooling therefore refuses HERE rather than at first use.
 		return ResolvedProfile{}, skipped, refuse("no available choice for role %q; skipped: %s", agent, describeSkipped(skipped))
 	}
+	// `price` orders the ELIGIBLE set by the providers' CURRENT prices, so the
+	// cheapest choice is first; it never draws from the random source, and a
+	// price it cannot read is an error rather than a silent fallback.
+	if agentConfig.Selection == "price" {
+		ordered, priceErr := r.orderByPrice(ctx, eligible)
+		if priceErr != nil {
+			return ResolvedProfile{}, skipped, priceErr
+		}
+		eligible = ordered
+	}
 	// Filter first, then draw: the shuffle must see the ELIGIBLE set, and it
 	// must not run at all for `preferred`, which stays byte-identical to the
 	// deterministic configured-order resolver it replaces.
@@ -1129,6 +1156,44 @@ func (r *Router) ResolveChoice(agent string) (ResolvedProfile, []SkippedChoice, 
 		r.rng.shuffle(len(eligible), func(i, j int) { eligible[i], eligible[j] = eligible[j], eligible[i] })
 	}
 	return eligible[0], skipped, nil
+}
+
+// orderByPrice asks each eligible provider's catalog for the model's CURRENT
+// price and orders the choices cheapest first: input, then output, then the
+// configured order for a tie. A price that cannot be read is an ERROR — skipping
+// the unpriceable provider would silently select a more expensive one, which is
+// the opposite of what this mode is asked for.
+func (r *Router) orderByPrice(ctx context.Context, eligible []ResolvedProfile) ([]ResolvedProfile, error) {
+	if len(eligible) < 2 {
+		return eligible, nil
+	}
+	type priced struct {
+		profile ResolvedProfile
+		price   Price
+	}
+	rows := make([]priced, 0, len(eligible))
+	for _, profile := range eligible {
+		provider, ok := r.cfg.Providers[profile.Provider]
+		if !ok {
+			return nil, refuse("price selection: provider %q is not configured", profile.Provider)
+		}
+		price, err := r.prices.Price(ctx, provider, profile.ModelID)
+		if err != nil {
+			return nil, refuse("price selection for role %q: %v", profile.Agent, err)
+		}
+		rows = append(rows, priced{profile: profile, price: price})
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].price.InputPerMillion != rows[j].price.InputPerMillion {
+			return rows[i].price.InputPerMillion < rows[j].price.InputPerMillion
+		}
+		return rows[i].price.OutputPerMillion < rows[j].price.OutputPerMillion
+	})
+	ordered := make([]ResolvedProfile, len(rows))
+	for index, row := range rows {
+		ordered[index] = row.profile
+	}
+	return ordered, nil
 }
 
 // dropSkipped removes one profile's skip entry. A lifted block is ATTEMPTED, so
