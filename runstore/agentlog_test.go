@@ -472,6 +472,7 @@ func TestAppendCollectionRefuses(t *testing.T) {
 		"relative root":      {"mount", leaf, "provider", good},
 		"leaf outside root":  {"", filepath.Join(t.TempDir(), "elsewhere"), "provider", good},
 		"collection in leaf": {"", filepath.Join(root, "@provider", "00"), "provider", good},
+		"not a leaf shape":   {"", filepath.Join(root, "x"), "provider", good},
 		"non-canonical row":  {"", "", "provider", []byte(`{"b":1, "a":2}`)},
 		"two rows in one":    {"", "", "provider", append(append([]byte(nil), good...), good...)},
 		"empty row":          {"", "", "provider", nil},
