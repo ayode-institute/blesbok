@@ -1,0 +1,463 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ayode-institute/blesbok/modelrouter"
+	"github.com/ayode-institute/blesbok/runstore"
+)
+
+func agentIdentity(b []byte) ([]byte, error) { return b, nil }
+
+// agentLogFixture builds one instance: a mount root, the issue leaf beneath it,
+// and a run store for the run the log belongs to.
+func agentLogFixture(t *testing.T) (agentLogOptions, *runstore.Store) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "mount")
+	leaf := filepath.Join(root, "blesbok", "00", "00", "00", "01", "blesbok-00000001")
+	instructions := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(instructions, []byte(`{"version":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return agentLogOptions{
+		leaf: leaf, root: root, issue: 7, instance: "instance-fixture", step: "planned-13",
+		pid: 4242, idleTimeout: 20 * time.Minute, instructions: instructions,
+		envNames: []string{"MODELROUTER_AUTH_TOKEN"},
+	}, store
+}
+
+func openFixture(t *testing.T) (*agentLog, *runstore.Store) {
+	t.Helper()
+	options, store := agentLogFixture(t)
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return log, store
+}
+
+// leafRows reads one collection file the way the mount stores it: canonical rows,
+// one per line.
+func leafRows(t *testing.T, leaf, collection string) []map[string]json.RawMessage {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(leaf, "@"+collection+"[_count]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []map[string]json.RawMessage
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var row map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatalf("%s row is not JSON: %s", collection, line)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func rowString(t *testing.T, row map[string]json.RawMessage, name string) string {
+	t.Helper()
+	raw, ok := row[name]
+	if !ok {
+		t.Fatalf("row has no %q member: %v", name, keys(row))
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("%q is not a string: %s", name, raw)
+	}
+	return value
+}
+
+func rowInt(t *testing.T, row map[string]json.RawMessage, name string) int64 {
+	t.Helper()
+	raw, ok := row[name]
+	if !ok {
+		t.Fatalf("row has no %q member: %v", name, keys(row))
+	}
+	var value int64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("%q is not an integer: %s", name, raw)
+	}
+	return value
+}
+
+func keys(row map[string]json.RawMessage) []string {
+	var names []string
+	for name := range row {
+		names = append(names, name)
+	}
+	return names
+}
+
+// F14: the ready row declares where the instance writes, and both declared
+// members are the ones the startup check validated.
+func TestAgentLogReadyRowDeclaresBothLocations(t *testing.T) {
+	log, store := openFixture(t)
+	if err := log.ready(); err != nil {
+		t.Fatal(err)
+	}
+	rows := leafRows(t, log.leaf, "session")
+	if len(rows) != 1 {
+		t.Fatalf("session holds %d rows, want the ready row alone", len(rows))
+	}
+	row := rows[0]
+	if kind := rowString(t, row, "kind"); kind != "ready" {
+		t.Fatalf("kind = %q", kind)
+	}
+	if leaf := rowString(t, row, "leaf"); leaf != log.leaf {
+		t.Fatalf("leaf = %q, want %q", leaf, log.leaf)
+	}
+	if root := rowString(t, row, "sassabyRoot"); root != log.root {
+		t.Fatalf("sassabyRoot = %q, want %q", root, log.root)
+	}
+	if issue := rowInt(t, row, "issue"); issue != 7 {
+		t.Fatalf("issue = %d", issue)
+	}
+	if step := rowString(t, row, "step"); step != "planned-13" {
+		t.Fatalf("step = %q", step)
+	}
+	var covers []string
+	if err := json.Unmarshal(row["covers"], &covers); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(covers, ",") != "provider,liveness,session,summary" {
+		t.Fatalf("covers = %v", covers)
+	}
+	// The journal holds the same row, marked: the leaf is a projection of the
+	// journal, and the run tree received nothing.
+	lines := journalRows(t, store.Dir)
+	if len(lines) != 1 || !lines[0].Unprojected || lines[0].Collection != "session" {
+		t.Fatalf("journal = %+v", lines)
+	}
+}
+
+func journalRows(t *testing.T, dir string) []struct {
+	Collection  string
+	Unprojected bool
+} {
+	t.Helper()
+	segments, err := filepath.Glob(filepath.Join(dir, "journal", "*.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		Collection  string
+		Unprojected bool
+	}
+	for _, segment := range segments {
+		data, err := os.ReadFile(segment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if line == "" {
+				continue
+			}
+			var row struct {
+				Collection  string `json:"collection"`
+				Unprojected bool   `json:"unprojected"`
+			}
+			if err := json.Unmarshal([]byte(line), &row); err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, struct {
+				Collection  string
+				Unprojected bool
+			}{row.Collection, row.Unprojected})
+		}
+	}
+	return rows
+}
+
+// F6/F8: the state machine follows the counters, names exactly the declared
+// states and verdicts, and goes dead on a vanished pid even at zero idle.
+func TestAgentLogLivenessStatesAndVerdicts(t *testing.T) {
+	log, _ := openFixture(t)
+	clock := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	log.now = func() time.Time { return clock }
+	log.startedAt = clock
+	log.lastGrowth = clock
+	log.procRoot = t.TempDir()
+	alive := filepath.Join(log.procRoot, "4242")
+	if err := os.Mkdir(alive, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	samples := []struct {
+		advance time.Duration
+		frame   bool
+		state   string
+		verdict string
+	}{
+		{0, false, "starting", "working"},
+		{time.Second, true, "thinking", "working"},
+		{time.Minute, false, "thinking", "working"},
+		// One second past the idle timeout, with the pid still alive.
+		{log.options.idleTimeout, false, "idle", "stalled"},
+	}
+	for index, sample := range samples {
+		clock = clock.Add(sample.advance)
+		if sample.frame {
+			log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 1},
+				modelrouter.DeltaCounts{Content: 4})
+		}
+		if err := log.Sample(); err != nil {
+			t.Fatalf("sample %d: %v", index, err)
+		}
+		rows := leafRows(t, log.leaf, "liveness")
+		row := rows[len(rows)-1]
+		if got := rowString(t, row, "state"); got != sample.state {
+			t.Fatalf("sample %d state = %q, want %q", index, got, sample.state)
+		}
+		if got := rowString(t, row, "verdict"); got != sample.verdict {
+			t.Fatalf("sample %d verdict = %q, want %q", index, got, sample.verdict)
+		}
+	}
+	// The agent process is gone: the verdict is dead even with zero silence.
+	clock = clock.Add(time.Second)
+	if err := os.Remove(alive); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row := leafRows(t, log.leaf, "liveness")
+	last := row[len(row)-1]
+	if got := rowString(t, last, "verdict"); got != "dead" {
+		t.Fatalf("verdict with a vanished pid = %q", got)
+	}
+	// endedToolCalls is absent: there is no tool-lifecycle feed, and the row says
+	// so rather than inventing a zero.
+	if _, present := last["endedToolCalls"]; present {
+		t.Fatal("endedToolCalls was zero-filled without a feed")
+	}
+}
+
+// F9: the claim matrix. One relative link while ready, none when stopped, a live
+// claim refused, a stale one replaced, and link I/O failure counted.
+func TestAgentLogLiveClaimMatrix(t *testing.T) {
+	log, _ := openFixture(t)
+	link := log.link
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("claim is not a link: %v", err)
+	}
+	target, err := os.Readlink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.IsAbs(target) {
+		t.Fatalf("claim target %q is absolute; the link must be relative", target)
+	}
+	if resolved := filepath.Join(filepath.Dir(link), target); filepath.Clean(resolved) != log.leaf {
+		t.Fatalf("claim resolves to %q, want %q", resolved, log.leaf)
+	}
+	log.Stop("test", 0)
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("stop left the claim behind: %v", err)
+	}
+	// A STOPPED claim is stale and is replaced.
+	stopped := writeClaimTarget(t, log, `{"verdict":"dead"}`)
+	options, store := agentLogFixtureFor(t, log)
+	second, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatalf("a stale claim was not replaceable: %v", err)
+	}
+	second.Stop("test", 0)
+	_ = stopped
+	// A LIVE claim is refused, and refusing is the ONE fatal agent-log outcome.
+	writeClaimTarget(t, log, `{"verdict":"working"}`)
+	options, store = agentLogFixtureFor(t, log)
+	if _, err = openAgentLog(store, options); !errors.Is(err, ErrAgentLogClaim) {
+		t.Fatalf("a live claim was taken: %v", err)
+	}
+	// Link I/O failure: the live directory cannot be created.
+	options, store = agentLogFixtureFor(t, log)
+	if err := os.RemoveAll(filepath.Join(log.root, "_live")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(log.root, "_live"), []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatalf("link I/O failure refused the launch: %v", err)
+	}
+	if failed.Failures() == 0 {
+		t.Fatal("link I/O failure was not counted")
+	}
+	if failed.liveLink {
+		t.Fatal("liveLink is true after a link I/O failure")
+	}
+}
+
+// writeClaimTarget plants a claim pointing at a leaf whose last liveness row has
+// the given verdict.
+func writeClaimTarget(t *testing.T, log *agentLog, row string) string {
+	t.Helper()
+	target := filepath.Join(log.root, "other", "00", "00", "00", "09", "other-00000009")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "@liveness"), []byte(row+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(log.root, "_live")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(log.root, "_live"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(filepath.Join(log.root, "_live"), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(relative, log.link); err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+// agentLogFixtureFor reuses an existing instance's mount and leaf, which is
+// exactly the contention case: a second instance for the SAME issue.
+func agentLogFixtureFor(t *testing.T, previous *agentLog) (agentLogOptions, *runstore.Store) {
+	t.Helper()
+	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	options := previous.options
+	options.root = previous.root
+	options.leaf = previous.leaf
+	return options, store
+}
+
+// F8b: a lost write is counted and never aborts the call.
+func TestAgentLogWriteFailureIsCountedNotFatal(t *testing.T) {
+	log, _ := openFixture(t)
+	if err := os.MkdirAll(filepath.Dir(log.leaf), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A FILE where the leaf directory belongs: every append under it must fail.
+	if err := os.WriteFile(log.leaf, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.ready(); err == nil {
+		t.Fatal("a write into a non-directory leaf reported success")
+	}
+	if log.Failures() == 0 {
+		t.Fatal("the lost write was not counted")
+	}
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-1", Route: "r", Model: "m", Terminal: "done"})
+	if log.Failures() < 2 {
+		t.Fatalf("attempt rows after a failing leaf counted %d failures", log.Failures())
+	}
+}
+
+// F10: one instance serves exactly one issue.
+func TestAgentLogOneIssueRule(t *testing.T) {
+	if issue, err := resolveAgentLogIssue(7, 7); err != nil || issue != 7 {
+		t.Fatalf("agreeing issues: %d %v", issue, err)
+	}
+	if issue, err := resolveAgentLogIssue(7, 0); err != nil || issue != 7 {
+		t.Fatalf("agent issue alone: %d %v", issue, err)
+	}
+	if issue, err := resolveAgentLogIssue(0, 9); err != nil || issue != 9 {
+		t.Fatalf("attribution issue alone: %d %v", issue, err)
+	}
+	if _, err := resolveAgentLogIssue(7, 9); err == nil {
+		t.Fatal("two different issues were accepted")
+	}
+	if _, err := resolveAgentLogIssue(0, 0); err == nil {
+		t.Fatal("zero issues were accepted")
+	}
+}
+
+// F2/F11: the delta windows sum to the finish row's per-class totals, and the
+// cumulative comes from the same counters.
+func TestAgentLogWindowsSumToTheFinishRow(t *testing.T) {
+	log, _ := openFixture(t)
+	clock := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	log.now = func() time.Time { return clock }
+	log.lastGrowth = clock
+	log.procRoot = t.TempDir()
+	if err := os.Mkdir(filepath.Join(log.procRoot, "4242"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for ordinal, content := range []int64{2, 3, 1} {
+		log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: ordinal + 1},
+			modelrouter.DeltaCounts{Content: content})
+		clock = clock.Add(time.Second)
+	}
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-2", Ordinal: 1},
+		modelrouter.DeltaCounts{Reasoning: 5})
+	log.flush()
+	rows := leafRows(t, log.leaf, "provider")
+	var deltaChars int64
+	var deltaFrames int64
+	for _, row := range rows {
+		if rowString(t, row, "kind") != "delta" {
+			continue
+		}
+		deltaChars += rowInt(t, row, "chars")
+		deltaFrames += rowInt(t, row, "frames")
+	}
+	if deltaChars != 11 || deltaFrames != 4 {
+		t.Fatalf("delta rows carry %d chars over %d frames, want 11 over 4", deltaChars, deltaFrames)
+	}
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-1", Route: "vercel/a", Model: "m",
+		Terminal: "done", TerminalFrame: &modelrouter.TerminalFrame{Kind: "stop", Source: "provider"}})
+	rows = leafRows(t, log.leaf, "provider")
+	var finish map[string]json.RawMessage
+	for _, row := range rows {
+		if rowString(t, row, "kind") == "finish" {
+			finish = row
+		}
+	}
+	if finish == nil {
+		t.Fatal("no finish row")
+	}
+	var chars struct {
+		Reasoning int64 `json:"reasoning"`
+		Content   int64 `json:"content"`
+		ToolArgs  int64 `json:"toolArgs"`
+	}
+	if err := json.Unmarshal(finish["chars"], &chars); err != nil {
+		t.Fatal(err)
+	}
+	// req-1's own windows carry six content characters; req-2's five reasoning
+	// characters belong to ITS finish row, not this one.
+	if chars.Content != 6 || chars.Reasoning != 0 {
+		t.Fatalf("finish chars %+v do not match req-1's windows (6 content, 0 reasoning)", chars)
+	}
+	var terminal struct {
+		Kind   string `json:"kind"`
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(finish["terminal"], &terminal); err != nil {
+		t.Fatal(err)
+	}
+	if terminal.Kind != "stop" || terminal.Source != "provider" {
+		t.Fatalf("terminal = %+v", terminal)
+	}
+}

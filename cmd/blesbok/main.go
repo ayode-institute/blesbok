@@ -105,6 +105,17 @@ func run(args []string) error {
 	attributionRunID := flags.String("attribution-run-id", "", "optional caller run/session id for the attributed run")
 	attributionHeaderFlags := repeatedFlag{}
 	flags.Var(&attributionHeaderFlags, "attribution-header", "repeatable <slot>=<header>: the request header that carries a slot (issue, entry-point, work-path, run). Declare all four or none; none reads no per-request attribution.")
+	// Agent log. Every one of these is EXPLICIT, and an absent -agent-leaf is the
+	// off state: a gateway that was not told which leaf it writes records no agent
+	// log rather than deriving one.
+	agentLeaf := flags.String("agent-leaf", "", "absolute issue leaf inside the Sassaby mount; enables agent-log mode")
+	agentIssue := flags.Int64("agent-issue", 0, "issue this agent instance serves (agent-log mode)")
+	agentInstance := flags.String("agent-instance", "", "instance id of this agent (agent-log mode)")
+	agentPID := flags.Int("agent-pid", 0, "pid of the agent process this gateway serves (agent-log mode)")
+	agentStep := flags.String("agent-step", "", "route step this agent is executing (agent-log mode)")
+	agentSession := flags.String("agent-session", "", "optional session id of this agent (agent-log mode)")
+	agentModel := flags.String("agent-model", "", "optional provider/model label for this agent (agent-log mode)")
+	agentIdle := flags.Duration("agent-idle-timeout", agentLogDefaultIdleTimeout, "silence after which the instance is idle and its verdict stalled (agent-log mode)")
 	instructions := flags.String("instructions", "", "required instruction-bundle manifest (serve mode)")
 	stateRoot := flags.String("state-root", "", "persistent root containing raw and sassaby trees")
 	resumeRoot := flags.String("resume-root", "", "tree POST /v1/resume resolves recorded runs beneath (default <state-root>/raw; empty disables the endpoint)")
@@ -143,6 +154,30 @@ func run(args []string) error {
 	if *instructions == "" {
 		return errors.New("-instructions <manifest.json> is required when serving")
 	}
+	agentLogs := agentLogOptions{
+		leaf: *agentLeaf, issue: *agentIssue, instance: *agentInstance, step: *agentStep,
+		session: *agentSession, model: *agentModel, pid: *agentPID, idleTimeout: *agentIdle,
+		instructions: *instructions,
+	}
+	if agentLogs.enabled() {
+		// ONE instance serves exactly ONE issue. Two different issues are a caller
+		// bug, and no issue at all is an unattributable log, so both are refused
+		// before the router exists and before any write.
+		issue, err := resolveAgentLogIssue(agentLogs.issue, attribution.IssueNumber)
+		if err != nil {
+			return err
+		}
+		agentLogs.issue = issue
+		names := []string{*tokenEnv, *recordSinkTokenEnv, defaultTokenEnv, alternateTokenEnv, *redactEnv}
+		names = append(names, strings.Split(*redactEnv, ",")...)
+		for _, provider := range cfg.Providers {
+			names = append(names, provider.APIKeyEnv)
+		}
+		agentLogs.envNames = sortedEnvNames(names...)
+		if err := agentLogs.validate(); err != nil {
+			return err
+		}
+	}
 	return serve(serveOptions{
 		instructions: *instructions, stateRoot: *stateRoot, sassabyRoot: *sassabyRoot, redactEnv: *redactEnv,
 		resumeRoot:         *resumeRoot,
@@ -157,6 +192,7 @@ func run(args []string) error {
 		attributionHeaders: attributionHeaders,
 		recordSink:         *recordSink,
 		recordSinkToken:    *recordSinkTokenEnv,
+		agentLog:           agentLogs,
 	})
 }
 
@@ -186,6 +222,7 @@ type serveOptions struct {
 	traceDir                                        string
 	attribution                                     modelrouter.Attribution
 	attributionHeaders                              modelrouter.AttributionHeaders
+	agentLog                                        agentLogOptions
 }
 
 // serviceBrokerEnabled reports whether this process may resolve a provider key
@@ -394,6 +431,35 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 			audit.record("modelrouter", record)
 		}
 	}
+	// The agent log is opened BEFORE the router: its declared locations are
+	// validated against this run's own id, its live claim is taken, and its ready
+	// row is written, so a launch that cannot address its leaf writes nothing.
+	var agent *agentLog
+	if options.agentLog.enabled() {
+		if audit == nil {
+			return errors.New("agent-log mode needs a run store; -agent-leaf requires -instructions")
+		}
+		opts := options.agentLog
+		opts.root = audit.mount
+		agent, err = openAgentLog(audit.store, opts)
+		if err != nil {
+			return err
+		}
+		defer agent.Stop("shutdown", 0)
+		// A row that cannot be published is COUNTED, never fatal (D8): an instance
+		// whose leaf is unwritable still serves inference, and its stop row reports
+		// how many writes were lost. The one agent-log refusal that does stop a
+		// launch is a live claim, taken above.
+		if readyErr := agent.ready(); readyErr != nil {
+			logf("blesbok: agent log ready row not published: %v", readyErr)
+		}
+		extra = append(extra, modelrouter.WithDeltaObserver(agent.ObserveFrame))
+		previous := attemptRecorder
+		attemptRecorder = func(record modelrouter.AttemptRecord) {
+			previous(record)
+			agent.Attempt(record)
+		}
+	}
 	extra = append(extra, modelrouter.WithAttemptRecorder(attemptRecorder), modelrouter.WithAttemptRequestRecorder(recorder.RecordAttemptRequest), modelrouter.WithBuildIdentity(gatewayBuildIdentity()))
 	router := newGatewayRouter(cfg, func(event modelrouter.RoutingEvent) {
 		logf("%s", event.LogLine())
@@ -404,6 +470,14 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 	server, err := modelrouter.NewServer(cfg, router, token)
 	if err != nil {
 		return err
+	}
+	if agent != nil {
+		if err = server.SetAgentLogScope(agentScopeKey(options.agentLog.instance), audit.role); err != nil {
+			return err
+		}
+		defer server.CloseAgentLogScope()
+		agent.SetProgressSource(func() uint64 { return server.AgentLogSnapshot().Sequence })
+		go agent.run()
 	}
 	server.SetTrace(recorder)
 	// A resume addresses an EARLIER run, so it resolves beneath the tree that
