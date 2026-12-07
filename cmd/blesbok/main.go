@@ -113,7 +113,6 @@ func run(args []string) error {
 	agentInstance := flags.String("agent-instance", "", "instance id of this agent (agent-log mode)")
 	agentPID := flags.Int("agent-pid", 0, "pid of the agent process this gateway serves (agent-log mode)")
 	agentStep := flags.String("agent-step", "", "route step this agent is executing (agent-log mode)")
-	agentModel := flags.String("agent-model", "", "optional provider/model label for this agent (agent-log mode)")
 	agentIdle := flags.Duration("agent-idle-timeout", agentLogDefaultIdleTimeout, "silence after which the instance is idle and its verdict stalled (agent-log mode)")
 	instructions := flags.String("instructions", "", "required instruction-bundle manifest (serve mode)")
 	stateRoot := flags.String("state-root", "", "persistent root containing raw and sassaby trees")
@@ -155,7 +154,7 @@ func run(args []string) error {
 	}
 	agentLogs := agentLogOptions{
 		leaf: *agentLeaf, issue: *agentIssue, instance: *agentInstance, step: *agentStep,
-		model: *agentModel, pid: *agentPID, idleTimeout: *agentIdle,
+		pid: *agentPID, idleTimeout: *agentIdle,
 		instructions: *instructions,
 	}
 	if agentLogs.enabled() {

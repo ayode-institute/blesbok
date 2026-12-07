@@ -453,8 +453,11 @@ type TerminalSummary struct {
 	Model    string `json:"model,omitempty"`
 }
 
-// ProviderAttemptRow opens one attempt. Unreported counts are OMITTED rather than
-// zero-filled: a provider that reported nothing is not a provider that reported 0.
+// ProviderAttemptRow records one attempt. Its model, route and effort are the
+// RESOLVED values the attempt actually used, which is why the row is written when
+// the attempt ends (see D11/A3): they are measurements, not declarations.
+// Unreported counts are OMITTED rather than zero-filled: a provider that reported
+// nothing is not a provider that reported 0.
 type ProviderAttemptRow struct {
 	RowHeader
 	Kind                string `json:"kind"`
@@ -522,7 +525,6 @@ type SessionReadyRow struct {
 	Issue             int64    `json:"issue"`
 	Leaf              string   `json:"leaf"`
 	Covers            []string `json:"covers"`
-	Model             string   `json:"model,omitempty"`
 	Step              string   `json:"step"`
 	Instance          string   `json:"instance"`
 	InstructionDigest string   `json:"instructionDigest"`
