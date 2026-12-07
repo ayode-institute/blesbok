@@ -1,0 +1,734 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package main
+
+// The agent log: what one agent INSTANCE did, published into the leaf of a
+// Sassaby mount the launcher named.
+//
+// Three rules shape every line of this file.
+//
+//  1. Nothing here is inferred. The leaf, the issue, the instance, the step and
+//     the pid are supplied at launch; this file never derives an address from a
+//     project and an issue number.
+//  2. A failure to publish is COUNTED, never fatal to inference (D8). A log that
+//     can abort a model call is worse than a log with holes, so every write path
+//     here increments logFailures and returns.
+//  3. The counters are READS of the gateway's own progress registry, not a second
+//     measurement. A row cannot disagree with /v1/progress because both sides
+//     read one snapshot.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ayode-institute/blesbok/modelrouter"
+	"github.com/ayode-institute/blesbok/runstore"
+)
+
+const (
+	// agentLogWindow is the delta-window cadence: one row per request per window.
+	agentLogWindow = 5 * time.Second
+	// agentLogTick is the liveness cadence. It is a CEILING: a state change emits
+	// immediately, so a watchdog reading ._last never needs to wait for a tick.
+	agentLogTick = 10 * time.Second
+	// agentLogDefaultIdleTimeout is the per-step silence after which the instance
+	// is `idle` and its verdict `stalled`. It is a flag, and it has a default only
+	// because a launch that omits it must still produce a verdict.
+	agentLogDefaultIdleTimeout = 20 * time.Minute
+)
+
+// ErrAgentLogClaim classifies a refused live claim, which is the one agent-log
+// failure that refuses a launch instead of being counted.
+var ErrAgentLogClaim = errors.New("agent-log: live claim refused")
+
+// agentLogOptions is the identity a launch declares. Every field is EXPLICIT: an
+// empty leaf means agent-log mode is off, not that a leaf should be computed.
+type agentLogOptions struct {
+	leaf         string
+	issue        int64
+	instance     string
+	step         string
+	session      string
+	model        string
+	pid          int
+	idleTimeout  time.Duration
+	root         string // resolved Sassaby mount root
+	envNames     []string
+	instructions string
+}
+
+// enabled reports whether this launch asked for an agent log.
+func (o agentLogOptions) enabled() bool { return strings.TrimSpace(o.leaf) != "" }
+
+// validate refuses an incomplete identity. It runs before the router exists, so
+// a refused launch writes nothing at all.
+func (o agentLogOptions) validate() error {
+	if !o.enabled() {
+		return nil
+	}
+	var missing []string
+	if o.instance == "" {
+		missing = append(missing, "-agent-instance")
+	}
+	if o.step == "" {
+		missing = append(missing, "-agent-step")
+	}
+	if o.pid <= 0 {
+		missing = append(missing, "-agent-pid")
+	}
+	if o.issue <= 0 {
+		missing = append(missing, "-agent-issue (or -attribution-issue)")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("agent-log mode is on (-agent-leaf) but %s %s required",
+			strings.Join(missing, ", "), plural(len(missing)))
+	}
+	if o.idleTimeout <= 0 {
+		return errors.New("-agent-idle-timeout must be greater than zero")
+	}
+	return nil
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return "is"
+	}
+	return "are"
+}
+
+// resolveAgentLogIssue applies the one-instance-one-issue rule (D13): the two
+// issue inputs may agree, one may be absent, but they may never disagree, and an
+// agent log with no issue at all is refused.
+func resolveAgentLogIssue(agentIssue, attributionIssue int64) (int64, error) {
+	if agentIssue > 0 && attributionIssue > 0 && agentIssue != attributionIssue {
+		return 0, fmt.Errorf("-agent-issue %d and -attribution-issue %d disagree; one instance serves one issue",
+			agentIssue, attributionIssue)
+	}
+	if agentIssue > 0 {
+		return agentIssue, nil
+	}
+	if attributionIssue > 0 {
+		return attributionIssue, nil
+	}
+	return 0, fmt.Errorf("agent-log mode requires exactly one issue: pass -agent-issue or -attribution-issue")
+}
+
+// deltaWindow accumulates one request's frames between flushes. The `total`
+// fields are the REQUEST's own lifetime counts: the finish row reports them, so
+// finish.chars is the sum of that request's windows and never another request's.
+type deltaWindow struct {
+	reasoning int64
+	content   int64
+	toolArgs  int64
+	frames    int
+	deduped   int
+	longest   time.Duration
+	last      time.Time
+
+	totalReasoning int64
+	totalContent   int64
+	totalToolArgs  int64
+}
+
+// totals is this request's per-class lifetime count.
+func (w deltaWindow) totals() (reasoning, content, toolArgs int64) {
+	return w.totalReasoning, w.totalContent, w.totalToolArgs
+}
+
+// agentLog is one instance's writer. It is safe for concurrent use: the router
+// calls ObserveFrame from stream readers while the ticker emits rows.
+type agentLog struct {
+	store       *runstore.Store
+	options     agentLogOptions
+	root        string
+	leaf        string
+	instruction string
+
+	now      func() time.Time
+	procRoot string
+
+	mu         sync.Mutex
+	windows    map[string]*deltaWindow
+	chars      runstore.ClassChars
+	frames     int64
+	state      string
+	lastGrowth time.Time
+	startedAt  time.Time
+	turns      int
+	verdict    string
+	// progressSource reads the gateway scope's own content sequence: the row
+	// reports what the registry measured instead of recomputing it.
+	progressSource func() uint64
+	liveLink       bool
+	link           string
+	liveRoot       string
+
+	failures atomic.Int64
+	// endedToolCalls is nil until a tool-lifecycle feed exists. The verdict never
+	// depends on it (D3), so its absence is stated, never zero-filled.
+	endedToolCalls *int
+
+	stopOnce sync.Once
+	stop     chan struct{}
+	sample   chan struct{}
+	done     chan struct{}
+}
+
+// openAgentLog validates the declared locations against THIS run and claims the
+// live link. It is the only place a refused launch can come from link state.
+func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, error) {
+	project, err := runstore.CheckDeclaredLocations(options.root, options.leaf, store.Run)
+	if err != nil {
+		return nil, err
+	}
+	digest, err := fileDigest(options.instructions)
+	if err != nil {
+		return nil, err
+	}
+	log := &agentLog{
+		store:       store,
+		options:     options,
+		root:        options.root,
+		leaf:        options.leaf,
+		instruction: digest,
+		now:         time.Now,
+		procRoot:    "/proc",
+		windows:     map[string]*deltaWindow{},
+		state:       "starting",
+		verdict:     "working",
+		startedAt:   time.Now(),
+		liveRoot:    filepath.Join(options.root, "_live"),
+		link:        filepath.Join(options.root, "_live", filepath.Base(options.leaf)),
+		stop:        make(chan struct{}),
+		sample:      make(chan struct{}, 1),
+		done:        make(chan struct{}),
+	}
+	log.lastGrowth = log.startedAt
+	log.link, err = filepath.Abs(log.link)
+	if err != nil {
+		return nil, err
+	}
+	if project == "" {
+		return nil, fmt.Errorf("%w: leaf %q names no project", runstore.ErrAgentLogRow, options.leaf)
+	}
+	if err = log.claim(); err != nil {
+		return nil, err
+	}
+	return log, nil
+}
+
+// fileDigest is the instruction bundle's identity as loaded: the bytes, not a
+// re-rendered form.
+func fileDigest(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	sum := sha256.New()
+	if _, err = io.Copy(sum, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// ready writes the @session ready row: what this instance is, where it writes,
+// and which collections it covers.
+func (l *agentLog) ready() error {
+	row := runstore.SessionReadyRow{
+		RowHeader:         runstore.NewRowHeader(l.now()),
+		Kind:              "ready",
+		Issue:             l.options.issue,
+		Leaf:              l.leaf,
+		Covers:            runstore.RowCoverNames(),
+		Model:             l.options.model,
+		Step:              l.options.step,
+		Instance:          l.options.instance,
+		InstructionDigest: l.instruction,
+		EnvNames:          append([]string(nil), l.options.envNames...),
+		SassabyRoot:       l.root,
+	}
+	if err := row.Validate(); err != nil {
+		return err
+	}
+	return l.emit("session", row)
+}
+
+// emit journals one row marked, then appends it to the leaf. The two writes are
+// ordered: the journal is the source of truth, and a row the journal refused is
+// never written to the leaf (D4).
+func (l *agentLog) emit(collection string, row any) error {
+	payload, err := json.Marshal(row)
+	if err != nil {
+		l.recordFailure()
+		return err
+	}
+	seq, canonical, err := l.store.RecordRaw(collection, payload)
+	if err != nil {
+		l.recordFailure()
+		return err
+	}
+	leafRow, err := runstore.BuildLeafRow(canonical, seq)
+	if err != nil {
+		l.recordFailure()
+		return err
+	}
+	if err = runstore.AppendCollection(l.root, l.leaf, collection, leafRow); err != nil {
+		l.recordFailure()
+		return err
+	}
+	return nil
+}
+
+// recordFailure counts one lost write. It never calls Store.Fail and never
+// returns anything a caller could treat as fatal.
+func (l *agentLog) recordFailure() {
+	l.failures.Add(1)
+}
+
+// Failures reports how many writes have been lost.
+func (l *agentLog) Failures() int64 { return l.failures.Load() }
+
+// ObserveFrame is the router's delta observer: one call per completed SSE event.
+func (l *agentLog) ObserveFrame(identity modelrouter.FrameIdentity, counts modelrouter.DeltaCounts) {
+	now := l.now()
+	l.mu.Lock()
+	l.frames++
+	l.chars.Reasoning += counts.Reasoning
+	l.chars.Content += counts.Content
+	l.chars.ToolArgs += counts.ToolArgs
+	grew := counts.Output() > 0
+	changed := false
+	if grew {
+		l.lastGrowth = now
+		if l.state != "stopping" && l.state != "thinking" {
+			l.state = "thinking"
+			changed = true
+		}
+	}
+	window := l.windows[identity.RequestID]
+	if window == nil {
+		window = &deltaWindow{last: now}
+		l.windows[identity.RequestID] = window
+	}
+	if !window.last.IsZero() {
+		if gap := now.Sub(window.last); gap > window.longest {
+			window.longest = gap
+		}
+	}
+	window.last = now
+	window.reasoning += counts.Reasoning
+	window.content += counts.Content
+	window.toolArgs += counts.ToolArgs
+	window.totalReasoning += counts.Reasoning
+	window.totalContent += counts.Content
+	window.totalToolArgs += counts.ToolArgs
+	window.frames++
+	l.mu.Unlock()
+	if changed {
+		// A state change is published immediately as well as on the tick: a
+		// watchdog reading the last row must not wait a full cadence to learn the
+		// agent started working.
+		select {
+		case l.sample <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// flush emits one delta row per request that has accumulated anything, and
+// resets those windows. It is called on the window cadence.
+func (l *agentLog) flush() {
+	now := l.now()
+	l.mu.Lock()
+	type pending struct {
+		request string
+		window  deltaWindow
+		chars   runstore.ClassChars
+	}
+	var rows []pending
+	for request, window := range l.windows {
+		if window.frames == 0 {
+			continue
+		}
+		rows = append(rows, pending{request: request, window: *window, chars: l.chars})
+		*window = deltaWindow{last: window.last, totalReasoning: window.totalReasoning,
+			totalContent: window.totalContent, totalToolArgs: window.totalToolArgs}
+	}
+	l.mu.Unlock()
+	for _, row := range rows {
+		class, chars := dominantClass(row.window)
+		delta := runstore.ProviderDeltaRow{
+			RowHeader:  runstore.NewRowHeader(now),
+			Kind:       "delta",
+			ReqID:      row.request,
+			Class:      class,
+			Frames:     row.window.frames,
+			Chars:      chars,
+			Deduped:    row.window.deduped,
+			Cumulative: row.chars,
+		}
+		if err := delta.Validate(); err != nil {
+			l.recordFailure()
+			continue
+		}
+		_ = l.emit("provider", delta)
+	}
+}
+
+// dominantClass names the class a window mostly carried. A window with no output
+// at all (keep-alives only) is still a window: it reports `content` with zero
+// characters, because a class outside the three would be a fourth bucket.
+func dominantClass(window deltaWindow) (string, int64) {
+	switch {
+	case window.reasoning >= window.content && window.reasoning >= window.toolArgs:
+		return "reasoning", window.reasoning
+	case window.toolArgs >= window.content:
+		return "tool_args", window.toolArgs
+	default:
+		return "content", window.content
+	}
+}
+
+// Attempt is called once per provider attempt, when its facts exist. It emits
+// the attempt row and the finish row for that attempt.
+func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
+	if record.RequestID == "" {
+		return
+	}
+	now := l.now()
+	attempt := runstore.ProviderAttemptRow{
+		RowHeader: runstore.NewRowHeader(now),
+		Kind:      "attempt",
+		ReqID:     record.RequestID,
+		Route:     record.Route,
+		Model:     record.Model,
+		Profile:   record.Profile,
+		Effort:    record.Effort,
+	}
+	if record.PromptTokensReportedMeasured {
+		tokens := int64(record.PromptTokensReported)
+		attempt.PromptTokens = &tokens
+	}
+	if err := attempt.Validate(); err != nil {
+		l.recordFailure()
+	} else {
+		_ = l.emit("provider", attempt)
+	}
+	l.mu.Lock()
+	window := l.windows[record.RequestID]
+	var chars runstore.ClassChars
+	var longest time.Duration
+	if window != nil {
+		chars.Reasoning, chars.Content, chars.ToolArgs = window.totals()
+		longest = window.longest
+	}
+	l.mu.Unlock()
+	terminal := runstore.TerminalSummary{Kind: record.Terminal, Source: "gateway"}
+	if record.TerminalFrame != nil {
+		terminal = runstore.TerminalSummary{
+			Kind: record.TerminalFrame.Kind, Source: record.TerminalFrame.Source,
+			FrameID: record.TerminalFrame.FrameID, Provider: record.TerminalFrame.Provider,
+			Model: record.TerminalFrame.Model,
+		}
+	}
+	finish := runstore.ProviderFinishRow{
+		RowHeader: runstore.NewRowHeader(now),
+		Kind:      "finish",
+		ReqID:     record.RequestID,
+		Chars:     chars,
+		Terminal:  terminal,
+	}
+	if err := finish.Validate(); err != nil {
+		l.recordFailure()
+	} else {
+		_ = l.emit("provider", finish)
+	}
+	l.mu.Lock()
+	l.turns++
+	turn := l.turns
+	l.mu.Unlock()
+	summary := runstore.SummaryRow{
+		RowHeader:    runstore.NewRowHeader(now),
+		Turn:         turn,
+		ReqID:        record.RequestID,
+		Chars:        finish.Chars,
+		LongestGapMs: longest.Milliseconds(),
+		Verdict:      l.verdictNow(now),
+	}
+	if record.PromptTokensReportedMeasured {
+		summary.Tokens = &runstore.TurnTokens{Prompt: int64(record.PromptTokensReported),
+			Completion: int64(record.CompletionTokensReported)}
+	}
+	if err := summary.Validate(); err != nil {
+		l.recordFailure()
+	} else if l.turns > 0 {
+		_ = l.emit("summary", summary)
+	}
+}
+
+// verdictNow reads the liveness verdict from the same rules the row publishes:
+// process liveness first, then silence.
+func (l *agentLog) verdictNow(now time.Time) string {
+	if !l.processAlive() {
+		return "dead"
+	}
+	l.mu.Lock()
+	idle := now.Sub(l.lastGrowth)
+	l.mu.Unlock()
+	if idle >= l.options.idleTimeout {
+		return "stalled"
+	}
+	return "working"
+}
+
+// processAlive reports whether the agent pid still exists. A /proc entry is the
+// cheapest honest answer; a pid that cannot be read is NOT assumed dead.
+func (l *agentLog) processAlive() bool {
+	if l.options.pid <= 0 {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(l.procRoot, fmt.Sprintf("%d", l.options.pid)))
+	return err == nil || !errors.Is(err, os.ErrNotExist)
+}
+
+// Sample recomputes the state and emits one liveness row. It is called on the
+// tick and immediately on a state change, so a watchdog never waits for a tick.
+func (l *agentLog) Sample() error {
+	now := l.now()
+	alive := l.processAlive()
+	l.mu.Lock()
+	idle := now.Sub(l.lastGrowth)
+	state := l.state
+	if !alive {
+		state = "idle"
+	} else if state != "stopping" && state != "starting" {
+		switch {
+		case idle >= l.options.idleTimeout:
+			state = "idle"
+		default:
+			state = "thinking"
+		}
+	}
+	l.state = state
+	verdict := "working"
+	if !alive {
+		verdict = "dead"
+	} else if state == "idle" && idle >= l.options.idleTimeout {
+		verdict = "stalled"
+	}
+	l.verdict = verdict
+	var sequence uint64
+	if l.progressSource != nil {
+		sequence = l.progressSource()
+	}
+	snapshot := runstore.SinceStart{
+		ReasoningChars: l.chars.Reasoning, ContentChars: l.chars.Content,
+		ToolArgChars: l.chars.ToolArgs, Frames: l.frames,
+		ProgressSeq: sequence,
+	}
+	turns, live := l.turns, l.liveLink
+	l.mu.Unlock()
+	row := runstore.LivenessRow{
+		RowHeader:      runstore.NewRowHeader(now),
+		State:          state,
+		Verdict:        verdict,
+		SinceStart:     snapshot,
+		CompletedTurns: turns,
+		EndedToolCalls: l.endedToolCalls,
+		IdleMs:         idle.Milliseconds(),
+		LogFailures:    l.failures.Load(),
+		LiveLink:       live,
+	}
+	if err := row.Validate(); err != nil {
+		l.recordFailure()
+		return err
+	}
+	return l.emit("liveness", row)
+}
+
+// SetProgressSource installs the reader for the gateway scope's content sequence.
+// It is a source rather than a value because the sequence moves while the run is
+// in progress.
+func (l *agentLog) SetProgressSource(source func() uint64) {
+	l.mu.Lock()
+	l.progressSource = source
+	l.mu.Unlock()
+}
+
+// run drives the two cadences until Stop closes the writer.
+func (l *agentLog) run() {
+	defer close(l.done)
+	window := time.NewTicker(agentLogWindow)
+	defer window.Stop()
+	tick := time.NewTicker(agentLogTick)
+	defer tick.Stop()
+	for {
+		select {
+		case <-window.C:
+			l.flush()
+		case <-tick.C:
+			_ = l.Sample()
+		case <-l.sample:
+			_ = l.Sample()
+		case <-l.stop:
+			return
+		}
+	}
+}
+
+// claim takes the live link, refusing only when another LIVE instance holds it.
+func (l *agentLog) claim() error {
+	if err := os.MkdirAll(l.liveRoot, 0700); err != nil {
+		l.recordFailure()
+		return nil
+	}
+	target, err := filepath.Rel(filepath.Dir(l.link), l.leaf)
+	if err != nil {
+		l.recordFailure()
+		return nil
+	}
+	if info, err := os.Lstat(l.link); err == nil {
+		switch {
+		case info.Mode()&os.ModeSymlink == 0:
+			return fmt.Errorf("%w: %s is not a link", ErrAgentLogClaim, l.link)
+		case !l.staleClaim():
+			return fmt.Errorf("%w: %s is held by a live instance", ErrAgentLogClaim, l.link)
+		default:
+			if err := os.Remove(l.link); err != nil {
+				return fmt.Errorf("%w: %v", ErrAgentLogClaim, err)
+			}
+		}
+	}
+	if err := os.Symlink(target, l.link); err != nil {
+		l.recordFailure()
+		return nil
+	}
+	l.mu.Lock()
+	l.liveLink = true
+	l.mu.Unlock()
+	return nil
+}
+
+// staleClaim reports whether the existing claim's target has stopped. An
+// unreadable or absent target is stale: a claim nobody can resolve is a claim
+// nobody is honouring.
+func (l *agentLog) staleClaim() bool {
+	if l.linkTarget() == l.leaf {
+		return true
+	}
+	current, err := os.Readlink(l.link)
+	if err != nil {
+		return true
+	}
+	target := current
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(l.link), current)
+	}
+	data, err := os.ReadFile(filepath.Join(target, "@liveness"))
+	if err != nil {
+		return true
+	}
+	return lastVerdict(data) != "working" && lastVerdict(data) != "stalled"
+}
+
+func (l *agentLog) linkTarget() string {
+	current, err := os.Readlink(l.link)
+	if err != nil {
+		return ""
+	}
+	if !filepath.IsAbs(current) {
+		current = filepath.Join(filepath.Dir(l.link), current)
+	}
+	return filepath.Clean(current)
+}
+
+// lastVerdict reads the verdict of the last liveness row in a collection's
+// bytes.
+func lastVerdict(data []byte) string {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		var row struct {
+			Verdict string `json:"verdict"`
+		}
+		if json.Unmarshal([]byte(lines[index]), &row) == nil && row.Verdict != "" {
+			return row.Verdict
+		}
+	}
+	return ""
+}
+
+// Stop marks the instance stopping, emits the stop row and releases the claim.
+func (l *agentLog) Stop(reason string, exitCode int) {
+	l.stopOnce.Do(func() {
+		close(l.stop)
+		l.mu.Lock()
+		l.state = "stopping"
+		l.mu.Unlock()
+		_ = l.Sample()
+		l.flush()
+		row := runstore.SessionStopRow{
+			RowHeader:   runstore.NewRowHeader(l.now()),
+			Kind:        "stop",
+			Reason:      reason,
+			ExitCode:    exitCode,
+			WallMs:      l.now().Sub(l.startedAt).Milliseconds(),
+			TreeKilled:  false,
+			LogFailures: l.failures.Load(),
+		}
+		if err := row.Validate(); err != nil {
+			l.recordFailure()
+		} else {
+			_ = l.emit("session", row)
+		}
+		if l.linkTarget() == l.leaf {
+			if err := os.Remove(l.link); err != nil {
+				l.recordFailure()
+			}
+		}
+		l.mu.Lock()
+		l.liveLink = false
+		l.mu.Unlock()
+	})
+}
+
+// agentScopeKey derives the instance's progress scope key. An instance id is
+// launcher-supplied and need not satisfy the scope grammar, so the key is a stable
+// digest of the id: the same instance always resolves to the same scope, and no id
+// can carry a character the header grammar refuses.
+func agentScopeKey(instance string) string {
+	sum := sha256.Sum256([]byte(instance))
+	return "agent-" + hex.EncodeToString(sum[:])[:24]
+}
+
+// sortedEnvNames renders the environment variable NAMES the gateway reads. Names
+// only: a value never reaches a row.
+func sortedEnvNames(names ...string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}

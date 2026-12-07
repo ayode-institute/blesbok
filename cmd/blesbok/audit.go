@@ -85,10 +85,14 @@ func safeHeaders(h http.Header, filter *secretFilter) []map[string]any {
 }
 
 type runAudit struct {
-	store            *runstore.Store
-	filter           *secretFilter
-	token            string
-	role             string
+	store  *runstore.Store
+	filter *secretFilter
+	token  string
+	role   string
+	// mount is the RESOLVED Sassaby mount root this run projects under. It is
+	// recorded once here so every later consumer (the agent log included) addresses
+	// the same tree the projections do, instead of resolving it a second time.
+	mount            string
 	projectionNotice sync.Once
 }
 
@@ -172,7 +176,7 @@ func openAudit(options serveOptions, token string) (*runAudit, error) {
 	if err = store.Record("events", map[string]any{"kind": "initialized"}); err != nil {
 		return fail(err)
 	}
-	audit := &runAudit{store: store, filter: filter, token: token, role: instructions.Role}
+	audit := &runAudit{store: store, filter: filter, token: token, role: instructions.Role, mount: mount}
 	audit.warnProjection()
 	return audit, nil
 }
