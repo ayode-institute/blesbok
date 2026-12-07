@@ -89,6 +89,10 @@ type runAudit struct {
 	filter *secretFilter
 	token  string
 	role   string
+	// observeRequest is the agent log's read of an authenticated provider
+	// request's headers (the native session id). It is nil when agent-log mode
+	// is off, so the audit path stays exactly as it was.
+	observeRequest func(http.Header, []byte)
 	// mount is the RESOLVED Sassaby mount root this run projects under. It is
 	// recorded once here so every later consumer (the agent log included) addresses
 	// the same tree the projections do, instead of resolving it a second time.
@@ -287,6 +291,9 @@ func (a *runAudit) handler(next http.Handler) http.Handler {
 			return
 		}
 		a.payload(id, "incoming", body)
+		if a.observeRequest != nil && r.URL.Path == "/v1/chat/completions" {
+			a.observeRequest(r.Header, body)
+		}
 		if readErr != nil {
 			a.record("errors", map[string]any{"req_id": id, "kind": "request_read", "error": readErr.Error()})
 		}

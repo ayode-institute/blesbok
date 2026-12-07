@@ -633,9 +633,9 @@ read-modify-write fallback:
 | Collection | Rows |
 |---|---|
 | `@provider` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
-| `@liveness` | state, verdict, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), idle milliseconds, lost writes, live-link state |
+| `@liveness` | state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes, live-link state |
 | `@session` | `ready` (leaf, `sassabyRoot`, coverage, instruction digest, environment variable NAMES) and `stop` (reason, exit code, wall time, lost writes) |
-| `@summary` | one row per turn boundary: characters, tokens when reported, the longest gap, the verdict |
+| `@summary` | the live totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, and cumulative tokens when reported |
 
 Every row opens with the same header: `v`, `ts` (RFC 3339 UTC), the canonical
 `issue`, the writer's `run` and `host`, and the instance's `step`, `instance` and
@@ -647,7 +647,13 @@ the digest of the journal row it projects, and the journal row is the source of
 truth.
 
 `@liveness` states are `starting`, `thinking`, `tool_input`, `tool_run`, `idle`
-and `stopping`; verdicts are `working`, `stalled` and `dead`. A state change is
+and `stopping`; verdicts are `working`, `stalled` and `dead`. `sessionId` and
+`model` are observed: the gateway records the session id from the caller's
+session header and the resolved route from the first provider attempt, and omits
+each until it has seen it. `message` measures the `messages` array the provider
+request actually carried — assistant messages as `turns`, the serialized array
+as `bytes`, and its content parts attributed to `reasoning`, `tool` or `text`.
+It is the gateway's message-level view, not a re-read of the agent's own store. A state change is
 published immediately and a tick publishes at least every 10 s, so a watchdog
 never waits a cadence to see the agent start working. `endedToolCalls` stays
 ABSENT until a tool-lifecycle feed exists: its absence is stated, never

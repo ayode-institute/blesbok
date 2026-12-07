@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -36,6 +37,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ayode-institute/blesbok/modelrouter"
 	"github.com/ayode-institute/blesbok/runstore"
@@ -208,6 +210,29 @@ type agentLog struct {
 	lastGrowth time.Time
 	startedAt  time.Time
 	turns      int
+	// modelCalls counts every provider attempt; turns counts the attempts that
+	// concluded a turn rather than falling through to another provider.
+	modelCalls  int
+	longestTurn time.Duration
+	// turnStarted holds the first attempt's start per request, so a turn that
+	// fell back through several providers is measured as one turn rather than as
+	// its last attempt.
+	turnStarted map[string]time.Time
+	// longestGap is the largest interval between two changes of P across the
+	// whole instance, not just one request window.
+	longestGap time.Duration
+	// sessionID and model are OBSERVED. The gateway learns the session from the
+	// caller's headers and the model from the first attempt; neither is computed
+	// here, so both are absent until seen.
+	sessionID string
+	model     *runstore.ModelRef
+	// message is the message-level view of the newest provider request.
+	message *runstore.MessageSnapshot
+	// tokens are cumulative sums of the provider's own reported counts. The
+	// boolean says the provider measured that count at least once; an unmeasured
+	// count stays absent rather than being reported as zero.
+	promptTokens, completionTokens, reasoningTokens int64
+	promptKnown, completionKnown, reasoningKnown    bool
 	// The agent process identity is declared after startup in deferred mode, and
 	// is fixed once accepted. ticks==0 is the legacy immediate-pid launch, whose
 	// liveness check is /proc existence rather than a recorded identity.
@@ -270,6 +295,7 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		now:         time.Now,
 		procRoot:    "/proc",
 		windows:     map[string]*deltaWindow{},
+		turnStarted: map[string]time.Time{},
 		state:       "starting",
 		startedAt:   time.Now(),
 		liveRoot:    filepath.Join(options.root, "_live"),
@@ -389,6 +415,120 @@ func (l *agentLog) recordFailure() {
 // Failures reports how many writes have been lost.
 func (l *agentLog) Failures() int64 { return l.failures.Load() }
 
+// ObserveRequest records what an incoming provider request states about the
+// native session: its id from the caller's headers and the message-level view of
+// the conversation from the body. It runs inside the audit handler, after the
+// request was authenticated and read; a value the caller did not send is never
+// guessed at.
+func (l *agentLog) ObserveRequest(headers http.Header, body []byte) {
+	if l == nil {
+		return
+	}
+	// The plugin and Klipspringer both name the session; either is the caller's
+	// own statement about which session this request belongs to.
+	for _, name := range []string{"X-Klipspringer-Session-Id", "X-Opencode-Session-Id", "X-Opencode-Session"} {
+		value := strings.TrimSpace(headers.Get(name))
+		if value == "" || len(value) > 512 || !utf8.ValidString(value) {
+			continue
+		}
+		l.mu.Lock()
+		l.sessionID = value
+		l.mu.Unlock()
+		break
+	}
+	if snapshot, ok := messageSnapshot(body); ok {
+		l.mu.Lock()
+		l.message = snapshot
+		l.mu.Unlock()
+	}
+}
+
+// messageSnapshot measures the messages array the provider request carried. It
+// is the message-level view the gateway actually received, not a re-read of the
+// agent's own store; a body without messages leaves the snapshot absent.
+func messageSnapshot(body []byte) (*runstore.MessageSnapshot, bool) {
+	var envelope struct {
+		Messages json.RawMessage `json:"messages"`
+	}
+	if len(body) == 0 || json.Unmarshal(body, &envelope) != nil || len(envelope.Messages) == 0 {
+		return nil, false
+	}
+	var messages []map[string]any
+	if json.Unmarshal(envelope.Messages, &messages) != nil {
+		return nil, false
+	}
+	snapshot := &runstore.MessageSnapshot{Bytes: int64(len(envelope.Messages))}
+	for _, message := range messages {
+		role, _ := message["role"].(string)
+		if role == "assistant" {
+			snapshot.Turns++
+		}
+		// A tool result's content is tool bytes whatever its shape; counting the
+		// whole message would also count its role and ids, which are overhead the
+		// top-level bytes figure already carries.
+		toolRole := strings.EqualFold(role, "tool")
+		switch content := message["content"].(type) {
+		case string:
+			if toolRole {
+				snapshot.PartsByType.Tool += int64(len(content))
+			} else {
+				snapshot.PartsByType.Text += int64(len(content))
+			}
+		case []any:
+			for _, part := range content {
+				size := int64(len(encodedJSON(part)))
+				class := partClass(part)
+				if toolRole {
+					class = "tool"
+				}
+				switch class {
+				case "reasoning":
+					snapshot.PartsByType.Reasoning += size
+				case "tool":
+					snapshot.PartsByType.Tool += size
+				default:
+					snapshot.PartsByType.Text += size
+				}
+			}
+		}
+		if calls, present := message["tool_calls"]; present {
+			snapshot.PartsByType.Tool += int64(len(encodedJSON(calls)))
+		}
+		if reasoning, ok := message["reasoning_content"].(string); ok {
+			snapshot.PartsByType.Reasoning += int64(len(reasoning))
+		}
+	}
+	return snapshot, true
+}
+
+// partClass maps an AI-SDK content part to the three classes the delta view
+// uses. A part that names none of them is text: the class set is closed, and a
+// fourth bucket would silently absorb what nobody classified.
+func partClass(part any) string {
+	object, ok := part.(map[string]any)
+	if !ok {
+		return "text"
+	}
+	kind, _ := object["type"].(string)
+	kind = strings.ToLower(kind)
+	switch {
+	case strings.Contains(kind, "reasoning"), strings.Contains(kind, "thinking"):
+		return "reasoning"
+	case strings.Contains(kind, "tool"):
+		return "tool"
+	default:
+		return "text"
+	}
+}
+
+func encodedJSON(value any) []byte {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
 // ObserveFrame is the router's delta observer: one call per completed SSE event.
 func (l *agentLog) ObserveFrame(identity modelrouter.FrameIdentity, counts modelrouter.DeltaCounts) {
 	now := l.now()
@@ -438,6 +578,13 @@ func (l *agentLog) ObserveFrame(identity modelrouter.FrameIdentity, counts model
 	window.totalToolArgs += counts.ToolArgs
 	changed := false
 	if counts.Output() > 0 {
+		// The summary's longestGapMs is the largest interval between changes of
+		// P, so keep-alive frames must not close a gap they never filled.
+		if !l.lastGrowth.IsZero() {
+			if gap := now.Sub(l.lastGrowth); gap > l.longestGap {
+				l.longestGap = gap
+			}
+		}
 		l.lastGrowth = now
 		if l.state != "stopping" {
 			// The class that grew tells the state: tool arguments are `tool_input`,
@@ -530,6 +677,8 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	attempt := runstore.ProviderAttemptRow{
 		RowHeader: l.header(now),
 		Kind:      "attempt",
+		Attempt:   record.Attempt,
+		Provider:  record.Provider,
 		ReqID:     record.RequestID,
 		Route:     record.Route,
 		Model:     record.Model,
@@ -548,10 +697,8 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	l.mu.Lock()
 	window := l.windows[record.RequestID]
 	var chars runstore.ClassChars
-	var longest time.Duration
 	if window != nil {
 		chars.Reasoning, chars.Content, chars.ToolArgs = window.totals()
-		longest = window.longest
 	}
 	l.mu.Unlock()
 	terminal := runstore.TerminalSummary{Kind: record.Terminal, Source: "gateway"}
@@ -574,27 +721,94 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	} else {
 		_ = l.emit("provider", finish)
 	}
+	// A fallback attempt is not a completed turn: the model call moved on to
+	// another provider. It still counts as a model call and is visible in
+	// @provider; @summary is the turn-level total.
+	completed := record.Outcome != "fallback" && record.Outcome != "cooldown_probed"
 	l.mu.Lock()
-	l.turns++
-	turn := l.turns
-	l.mu.Unlock()
-	summary := runstore.SummaryRow{
-		RowHeader:    l.header(now),
-		Turn:         turn,
-		ReqID:        record.RequestID,
-		Chars:        finish.Chars,
-		LongestGapMs: longest.Milliseconds(),
-		Verdict:      l.verdictNow(now),
+	if record.Provider != "" || record.Model != "" {
+		l.model = &runstore.ModelRef{Provider: record.Provider, Model: record.Model, Effort: record.Effort}
+	}
+	l.modelCalls++
+	if completed {
+		l.turns++
+	}
+	if _, present := l.turnStarted[record.RequestID]; !present {
+		if started, err := time.Parse(time.RFC3339Nano, record.StartedAt); err == nil {
+			l.turnStarted[record.RequestID] = started
+		}
+	}
+	if completed {
+		var duration time.Duration
+		if started := l.turnStarted[record.RequestID]; !started.IsZero() {
+			if ended, err := time.Parse(time.RFC3339Nano, record.EndedAt); err == nil {
+				duration = ended.Sub(started)
+			}
+		}
+		if duration <= 0 {
+			if parsed, err := time.ParseDuration(record.Duration); err == nil {
+				duration = parsed
+			}
+		}
+		if duration > l.longestTurn {
+			l.longestTurn = duration
+		}
+		delete(l.turnStarted, record.RequestID)
 	}
 	if record.PromptTokensReportedMeasured {
-		summary.Tokens = &runstore.TurnTokens{Prompt: int64(record.PromptTokensReported),
-			Completion: int64(record.CompletionTokensReported)}
+		l.promptTokens += int64(record.PromptTokensReported)
+		l.promptKnown = true
+	}
+	if record.CompletionTokensReportedMeasured {
+		l.completionTokens += int64(record.CompletionTokensReported)
+		l.completionKnown = true
+	}
+	if record.ReasoningTokensReportedMeasured {
+		l.reasoningTokens += int64(record.ReasoningTokensReported)
+		l.reasoningKnown = true
+	}
+	turns, modelCalls := l.turns, l.modelCalls
+	longestTurn, longestGap := l.longestTurn, l.longestGap
+	tokens := l.tokenTotalsLocked()
+	l.mu.Unlock()
+	if !completed {
+		return
+	}
+	summary := runstore.SummaryRow{
+		RowHeader:     l.header(now),
+		Turns:         turns,
+		ModelCalls:    modelCalls,
+		LongestTurnMs: longestTurn.Milliseconds(),
+		LongestGapMs:  longestGap.Milliseconds(),
+		Tokens:        tokens,
 	}
 	if err := summary.Validate(); err != nil {
 		l.recordFailure()
-	} else if l.turns > 0 {
+	} else {
 		_ = l.emit("summary", summary)
 	}
+}
+
+// tokenTotalsLocked renders the cumulative provider counts. A count the
+// provider never measured is absent, never zero.
+func (l *agentLog) tokenTotalsLocked() *runstore.TokenTotals {
+	if !l.promptKnown && !l.completionKnown && !l.reasoningKnown {
+		return nil
+	}
+	totals := &runstore.TokenTotals{}
+	if l.promptKnown {
+		value := l.promptTokens
+		totals.Prompt = &value
+	}
+	if l.completionKnown {
+		value := l.completionTokens
+		totals.Completion = &value
+	}
+	if l.reasoningKnown {
+		value := l.reasoningTokens
+		totals.Reasoning = &value
+	}
+	return totals
 }
 
 // verdictFor is the ONE liveness rule: process liveness first, then silence.
@@ -797,15 +1011,29 @@ func (l *agentLog) Sample() error {
 	live := l.liveLink
 	pid := l.pid
 	lastGrowth := l.lastGrowth
+	sessionID := l.sessionID
+	var model *runstore.ModelRef
+	if l.model != nil {
+		value := *l.model
+		model = &value
+	}
+	var message *runstore.MessageSnapshot
+	if l.message != nil {
+		value := *l.message
+		message = &value
+	}
 	l.mu.Unlock()
 	row := runstore.LivenessRow{
 		RowHeader:      l.header(now),
 		PID:            pid,
+		SessionID:      sessionID,
 		State:          state,
 		Verdict:        verdict,
 		ProgressSeq:    sequence,
 		LastProgressAt: lastGrowth.UTC().Format(time.RFC3339Nano),
 		SinceStart:     snapshot,
+		Message:        message,
+		Model:          model,
 		IdleMs:         idle.Milliseconds(),
 		LogFailures:    l.failures.Load(),
 		LiveLink:       live,

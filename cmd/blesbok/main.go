@@ -483,6 +483,10 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 			agent.Attempt(record)
 		}
 	}
+	if audit != nil && agent != nil {
+		// The audit handler is built after this and reads the field per request.
+		audit.observeRequest = agent.ObserveRequest
+	}
 	extra = append(extra, modelrouter.WithAttemptRecorder(attemptRecorder), modelrouter.WithAttemptRequestRecorder(recorder.RecordAttemptRequest), modelrouter.WithBuildIdentity(gatewayBuildIdentity()))
 	router := newGatewayRouter(cfg, func(event modelrouter.RoutingEvent) {
 		logf("%s", event.LogLine())

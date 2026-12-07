@@ -576,6 +576,8 @@ type TerminalSummary struct {
 type ProviderAttemptRow struct {
 	RowHeader
 	Kind                string `json:"kind"`
+	Attempt             int    `json:"attempt"`
+	Provider            string `json:"provider,omitempty"`
 	ReqID               string `json:"reqId"`
 	Route               string `json:"route"`
 	Model               string `json:"model"`
@@ -620,20 +622,48 @@ type SinceStart struct {
 	Frames         int64 `json:"frames"`
 }
 
+// ModelRef is the RESOLVED route an instance is actually using: the provider,
+// the provider-side model id, and the reasoning effort. It is absent until the
+// first attempt reports it, because a configured route is not a measurement.
+type ModelRef struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort,omitempty"`
+}
+
+// MessageSnapshot is the message-level view of the conversation the gateway
+// received. Bytes is the serialized messages array; PartsByType is the share of
+// it attributable to each class, so the message view and the delta view can be
+// compared from the same liveness row.
+type MessageSnapshot struct {
+	Turns       int   `json:"turns"`
+	Bytes       int64 `json:"bytes"`
+	PartsByType struct {
+		Reasoning int64 `json:"reasoning"`
+		Tool      int64 `json:"tool"`
+		Text      int64 `json:"text"`
+	} `json:"partsByType"`
+}
+
 // LivenessRow is one tick of the agent's state. EndedToolCalls is nullable: the
 // tool-lifecycle feed is owned outside this repository, and the VERDICT does not
-// depend on it, so its absence is stated rather than zero-filled.
+// depend on it, so its absence is stated rather than zero-filled. SessionID,
+// Message and Model are observed facts, so they are omitted until the gateway
+// has seen them.
 type LivenessRow struct {
 	RowHeader
-	PID            int        `json:"pid,omitempty"`
-	State          string     `json:"state"`
-	Verdict        string     `json:"verdict"`
-	ProgressSeq    uint64     `json:"progressSeq"`
-	LastProgressAt string     `json:"lastProgressAt"`
-	SinceStart     SinceStart `json:"sinceStart"`
-	IdleMs         int64      `json:"idleMs"`
-	LogFailures    int64      `json:"logFailures"`
-	LiveLink       bool       `json:"liveLink"`
+	PID            int              `json:"pid,omitempty"`
+	SessionID      string           `json:"sessionId,omitempty"`
+	State          string           `json:"state"`
+	Verdict        string           `json:"verdict"`
+	ProgressSeq    uint64           `json:"progressSeq"`
+	LastProgressAt string           `json:"lastProgressAt"`
+	SinceStart     SinceStart       `json:"sinceStart"`
+	Message        *MessageSnapshot `json:"message,omitempty"`
+	Model          *ModelRef        `json:"model,omitempty"`
+	IdleMs         int64            `json:"idleMs"`
+	LogFailures    int64            `json:"logFailures"`
+	LiveLink       bool             `json:"liveLink"`
 }
 
 // SessionReadyRow declares what this instance is and where it writes. Leaf and
@@ -664,23 +694,26 @@ type SessionStopRow struct {
 	LogFailures int64  `json:"logFailures"`
 }
 
-// TurnTokens are the provider's own token counts for one turn, when it reported
-// them.
-type TurnTokens struct {
-	Prompt     int64 `json:"prompt"`
-	Completion int64 `json:"completion"`
-	Reasoning  int64 `json:"reasoning,omitempty"`
+// TokenTotals are the provider's own token counts since the instance started.
+// Each count is optional: a provider that did not measure one leaves that member
+// out rather than reporting a zero.
+type TokenTotals struct {
+	Prompt     *int64 `json:"prompt,omitempty"`
+	Completion *int64 `json:"completion,omitempty"`
+	Reasoning  *int64 `json:"reasoning,omitempty"`
 }
 
-// SummaryRow is one turn boundary: what it produced, and how long it was silent.
+// SummaryRow is the live total at a turn boundary: one row per completed turn,
+// and `_last` is the running total. It deliberately carries no per-turn detail;
+// @provider is where the per-attempt facts live.
 type SummaryRow struct {
 	RowHeader
-	Turn         int         `json:"turn"`
-	ReqID        string      `json:"reqId"`
-	Chars        ClassChars  `json:"chars"`
-	Tokens       *TurnTokens `json:"tokens,omitempty"`
-	LongestGapMs int64       `json:"longestGapMs"`
-	Verdict      string      `json:"verdict"`
+	Turns         int          `json:"turns"`
+	ModelCalls    int          `json:"modelCalls"`
+	ToolCalls     *int         `json:"toolCalls,omitempty"`
+	LongestTurnMs int64        `json:"longestTurnMs"`
+	LongestGapMs  int64        `json:"longestGapMs"`
+	Tokens        *TokenTotals `json:"tokens,omitempty"`
 }
 
 // RowCoverNames are the ready row's declared coverage: the four bare collection
@@ -704,6 +737,9 @@ func (row ProviderAttemptRow) Validate() error {
 	}
 	if row.ReqID == "" {
 		return fmt.Errorf("%w: attempt row has no request id", ErrAgentLogRow)
+	}
+	if row.Attempt < 0 {
+		return fmt.Errorf("%w: attempt row has a negative ordinal", ErrAgentLogRow)
 	}
 	return nil
 }
@@ -770,6 +806,12 @@ func (row LivenessRow) Validate() error {
 	if row.SinceStart.EndedToolCalls != nil && *row.SinceStart.EndedToolCalls < 0 {
 		return fmt.Errorf("%w: liveness row has a negative ended tool calls", ErrAgentLogRow)
 	}
+	if row.Message != nil {
+		if row.Message.Turns < 0 || row.Message.Bytes < 0 ||
+			row.Message.PartsByType.Reasoning < 0 || row.Message.PartsByType.Tool < 0 || row.Message.PartsByType.Text < 0 {
+			return fmt.Errorf("%w: liveness message snapshot has a negative count", ErrAgentLogRow)
+		}
+	}
 	return nil
 }
 
@@ -816,19 +858,26 @@ func (row SessionStopRow) Validate() error {
 	return nil
 }
 
-// Validate refuses a summary row that carries no turn.
+// Validate refuses a summary row whose totals cannot describe one instance.
 func (row SummaryRow) Validate() error {
 	if err := row.RowHeader.Validate(); err != nil {
 		return err
 	}
-	if row.Turn <= 0 || row.ReqID == "" {
-		return fmt.Errorf("%w: summary row is incomplete", ErrAgentLogRow)
+	if row.Turns < 0 || row.ModelCalls < 0 || row.Turns > row.ModelCalls {
+		return fmt.Errorf("%w: summary row has an impossible turn count", ErrAgentLogRow)
 	}
-	if !containsString(livenessVerdicts, row.Verdict) {
-		return fmt.Errorf("%w: summary verdict %q", ErrAgentLogRow, row.Verdict)
+	if row.LongestTurnMs < 0 || row.LongestGapMs < 0 {
+		return fmt.Errorf("%w: summary row has a negative duration", ErrAgentLogRow)
 	}
-	if row.LongestGapMs < 0 || row.Chars.Reasoning < 0 || row.Chars.Content < 0 || row.Chars.ToolArgs < 0 {
-		return fmt.Errorf("%w: summary row has a negative count", ErrAgentLogRow)
+	if row.ToolCalls != nil && *row.ToolCalls < 0 {
+		return fmt.Errorf("%w: summary row has a negative tool count", ErrAgentLogRow)
+	}
+	if row.Tokens != nil {
+		for _, count := range []*int64{row.Tokens.Prompt, row.Tokens.Completion, row.Tokens.Reasoning} {
+			if count != nil && *count < 0 {
+				return fmt.Errorf("%w: summary row has a negative token count", ErrAgentLogRow)
+			}
+		}
 	}
 	return nil
 }

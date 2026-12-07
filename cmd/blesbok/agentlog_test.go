@@ -9,6 +9,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -502,14 +503,24 @@ func TestAgentLogWindowsSumToTheFinishRow(t *testing.T) {
 	if counters.Content != 6 || counters.Reasoning != 5 {
 		t.Fatalf("sinceStart %+v does not equal the finish rows' totals (6 content, 5 reasoning)", counters)
 	}
-	// One summary row per turn boundary, numbered in order.
+	// One summary row per turn boundary, carrying the live totals rather than
+	// that turn's detail. `turns` and `modelCalls` are cumulative; the per-turn
+	// fields live in @provider.
 	summaries := leafRows(t, log.leaf, "summary")
 	if len(summaries) != 2 {
 		t.Fatalf("summary rows = %d, want one per turn", len(summaries))
 	}
 	for index, summary := range summaries {
-		if turn := rowInt(t, summary, "turn"); turn != int64(index+1) {
-			t.Fatalf("summary %d turn = %d", index, turn)
+		if turns := rowInt(t, summary, "turns"); turns != int64(index+1) {
+			t.Fatalf("summary %d turns = %d", index, turns)
+		}
+		if calls := rowInt(t, summary, "modelCalls"); calls != int64(index+1) {
+			t.Fatalf("summary %d modelCalls = %d", index, calls)
+		}
+		for _, absent := range []string{"turn", "reqId", "chars", "verdict"} {
+			if _, present := summary[absent]; present {
+				t.Fatalf("summary %d carries per-turn member %q: %v", index, absent, summary)
+			}
 		}
 	}
 	var terminal struct {
@@ -638,5 +649,178 @@ func TestAgentLogRefusesAnIssueRefThatDisagreesWithTheLeaf(t *testing.T) {
 		if _, err := openAgentLog(store, options); err == nil {
 			t.Fatalf("%s was accepted: %q", name, ref)
 		}
+	}
+}
+
+// The summary is a live total at a completed turn: a fallback attempt is a model
+// call but not a turn, and token counts are summed only when the provider
+// actually reported them.
+func TestSummaryCarriesCumulativeTotals(t *testing.T) {
+	log, _ := openFixture(t)
+	log.Attempt(modelrouter.AttemptRecord{
+		RequestID: "req-turn", Attempt: 1, Provider: "openrouter", Model: "model-a", Effort: "high",
+		Outcome: "fallback", Duration: "2s",
+		StartedAt: "2026-12-07T19:00:00Z", EndedAt: "2026-12-07T19:00:02Z",
+	})
+	log.Attempt(modelrouter.AttemptRecord{
+		RequestID: "req-turn", Attempt: 2, Provider: "vercel", Model: "model-b", Effort: "low",
+		Outcome: "success", Duration: "5s", Terminal: "stop",
+		StartedAt: "2026-12-07T19:00:03Z", EndedAt: "2026-12-07T19:00:08Z",
+		PromptTokensReported: 100, PromptTokensReportedMeasured: true,
+		CompletionTokensReported: 40, CompletionTokensReportedMeasured: true,
+	})
+	summaries := leafRows(t, log.leaf, "summary")
+	if len(summaries) != 1 {
+		t.Fatalf("summary rows = %d, want one completed turn", len(summaries))
+	}
+	row := summaries[0]
+	if turns := rowInt(t, row, "turns"); turns != 1 {
+		t.Fatalf("turns = %d, want 1", turns)
+	}
+	if calls := rowInt(t, row, "modelCalls"); calls != 2 {
+		t.Fatalf("modelCalls = %d, want 2", calls)
+	}
+	// The turn started with the fallback attempt and ended with the success, so
+	// the turn is 8 s even though no single attempt lasted that long.
+	if longest := rowInt(t, row, "longestTurnMs"); longest != 8000 {
+		t.Fatalf("longestTurnMs = %d, want 8000", longest)
+	}
+	var tokens struct {
+		Prompt     *int64 `json:"prompt"`
+		Completion *int64 `json:"completion"`
+		Reasoning  *int64 `json:"reasoning"`
+	}
+	if err := json.Unmarshal(row["tokens"], &tokens); err != nil {
+		t.Fatal(err)
+	}
+	if tokens.Prompt == nil || *tokens.Prompt != 100 || tokens.Completion == nil || *tokens.Completion != 40 {
+		t.Fatalf("tokens = %+v, want prompt 100 and completion 40", tokens)
+	}
+	if tokens.Reasoning != nil {
+		t.Fatalf("an unreported reasoning count was zero-filled: %d", *tokens.Reasoning)
+	}
+	// The attempt row names the provider and the attempt ordinal, not just the
+	// route: a fallback sequence is unreadable without them.
+	found := false
+	for _, row := range leafRows(t, log.leaf, "provider") {
+		if rowString(t, row, "kind") != "attempt" || rowString(t, row, "provider") != "openrouter" {
+			continue
+		}
+		found = true
+		if attempt := rowInt(t, row, "attempt"); attempt != 1 {
+			t.Fatalf("attempt ordinal = %d", attempt)
+		}
+	}
+	if !found {
+		t.Fatal("the fallback attempt row was not published")
+	}
+}
+
+// The native session and the resolved model are observations: the gateway
+// records them when it sees them, and the row states their absence before that
+// rather than inventing either.
+func TestLivenessCarriesTheObservedSessionAndModel(t *testing.T) {
+	log, _ := openFixture(t)
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	first := leafRows(t, log.leaf, "liveness")[0]
+	for _, absent := range []string{"sessionId", "model"} {
+		if _, present := first[absent]; present {
+			t.Fatalf("%s was published before it was observed: %v", absent, first)
+		}
+	}
+	log.ObserveRequest(http.Header{"X-Klipspringer-Session-Id": {"ses_fixture"}}, nil)
+	log.Attempt(modelrouter.AttemptRecord{
+		RequestID: "req-model", Provider: "openrouter", Model: "openai/gpt-6-luna",
+		Effort: "max", Outcome: "success", Terminal: "stop",
+	})
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	rows := leafRows(t, log.leaf, "liveness")
+	row := rows[len(rows)-1]
+	if session := rowString(t, row, "sessionId"); session != "ses_fixture" {
+		t.Fatalf("sessionId = %q", session)
+	}
+	var model struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		Effort   string `json:"effort"`
+	}
+	if err := json.Unmarshal(row["model"], &model); err != nil {
+		t.Fatal(err)
+	}
+	if model.Provider != "openrouter" || model.Model != "openai/gpt-6-luna" || model.Effort != "max" {
+		t.Fatalf("model = %+v", model)
+	}
+}
+
+// The summary's longestGapMs is the largest interval between changes of P. A
+// keep-alive frame is a frame but not a change, so it must not close the gap it
+// did not fill.
+func TestSummaryLongestGapCountsOnlyProgress(t *testing.T) {
+	log, _ := openFixture(t)
+	clock := time.Now()
+	log.now = func() time.Time { return clock }
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 1}, modelrouter.DeltaCounts{Content: 1})
+	clock = clock.Add(20 * time.Second)
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 2}, modelrouter.DeltaCounts{})
+	clock = clock.Add(10 * time.Second)
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 3}, modelrouter.DeltaCounts{Content: 1})
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-1", Outcome: "success", Duration: "1s", Terminal: "stop"})
+	rows := leafRows(t, log.leaf, "summary")
+	if len(rows) != 1 {
+		t.Fatalf("summary rows = %d", len(rows))
+	}
+	if gap := rowInt(t, rows[0], "longestGapMs"); gap != 30000 {
+		t.Fatalf("longestGapMs = %d, want 30000 (keep-alive at 20s is not progress)", gap)
+	}
+}
+
+// The message block is measured from the provider request the gateway received:
+// assistant messages are turns, and content parts are attributed to the same
+// three classes the delta view uses.
+func TestLivenessCarriesTheMessageSnapshot(t *testing.T) {
+	log, _ := openFixture(t)
+	body := []byte(`{"messages":[` +
+		`{"role":"system","content":"system prompt"},` +
+		`{"role":"user","content":[{"type":"text","text":"hello"}]},` +
+		`{"role":"assistant","content":[{"type":"reasoning","text":"why"}],"tool_calls":[{"id":"t1","type":"function","function":{"name":"grep","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"t1","content":"result"}]}`)
+	log.ObserveRequest(http.Header{}, body)
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	rows := leafRows(t, log.leaf, "liveness")
+	row := rows[len(rows)-1]
+	var message struct {
+		Turns       int              `json:"turns"`
+		Bytes       int64            `json:"bytes"`
+		PartsByType map[string]int64 `json:"partsByType"`
+	}
+	if err := json.Unmarshal(row["message"], &message); err != nil {
+		t.Fatal(err)
+	}
+	if message.Turns != 1 {
+		t.Fatalf("message turns = %d, want 1", message.Turns)
+	}
+	var envelope struct {
+		Messages json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if message.Bytes != int64(len(envelope.Messages)) {
+		t.Fatalf("message bytes = %d, want %d", message.Bytes, len(envelope.Messages))
+	}
+	for _, class := range []string{"reasoning", "tool", "text"} {
+		if message.PartsByType[class] <= 0 {
+			t.Fatalf("message partsByType.%s = %d, want a measured share", class, message.PartsByType[class])
+		}
+	}
+	parts := message.PartsByType["reasoning"] + message.PartsByType["tool"] + message.PartsByType["text"]
+	if parts > message.Bytes {
+		t.Fatalf("partsByType sums to %d, above the %d-byte messages array", parts, message.Bytes)
 	}
 }
