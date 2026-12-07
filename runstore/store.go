@@ -143,17 +143,22 @@ type Sanitizer func([]byte) ([]byte, error)
 type Projector func(relative string, records []byte) error
 
 // Event is one journal row: host and run identity, stream position, collection and the recorded data.
+// Unprojected marks a row the journal keeps but the run tree must not receive
+// (the agent log). It is additive: a row without the marker is exactly the row
+// this build and every earlier build wrote, and replay refuses a marked row it
+// cannot classify rather than projecting it.
 type Event struct {
-	HostID     string          `json:"hostId"`
-	Version    int             `json:"version"`
-	Router     string          `json:"router"`
-	Run        string          `json:"run"`
-	Sequence   uint64          `json:"sequence"`
-	Time       string          `json:"time"`
-	Collection string          `json:"collection"`
-	Data       json.RawMessage `json:"data"`
-	source     *Artifact
-	projected  []byte
+	HostID      string          `json:"hostId"`
+	Version     int             `json:"version"`
+	Router      string          `json:"router"`
+	Run         string          `json:"run"`
+	Sequence    uint64          `json:"sequence"`
+	Time        string          `json:"time"`
+	Collection  string          `json:"collection"`
+	Data        json.RawMessage `json:"data"`
+	Unprojected bool            `json:"unprojected,omitempty"`
+	source      *Artifact
+	projected   []byte
 }
 
 // Artifact names the exact bytes of a raw record: path, offset, length and digest.
@@ -401,6 +406,12 @@ func (s *Store) Record(collection string, value any) error {
 	if collection == "lifecycle" {
 		return errors.New("typed lifecycle requires RecordLifecycle")
 	}
+	if agentLogCollection(collection) {
+		// The four agent-log collections are journaled MARKED and never projected
+		// (RecordRaw). A projected row under one of those names would break the
+		// {collection} ⟺ {marked} rule replay enforces, so it is refused here.
+		return fmt.Errorf("%w: collection %q requires RecordRaw", ErrAgentLogRow, collection)
+	}
 	data, e := json.Marshal(value)
 	if e != nil {
 		return s.Fail(e)
@@ -429,27 +440,50 @@ func (s *Store) Record(collection string, value any) error {
 	return s.recordLocked(collection, data)
 }
 
-func (s *Store) recordLocked(collection string, data []byte) error {
+// journalEntry is one prepared, not-yet-durable journal row. prepareJournalLocked
+// computes everything the append needs and CHANGES NO STORE STATE; only
+// commitJournalLocked mutates the store, and only after the bytes are durable.
+// The split exists because two kinds of row share the append path and must not
+// each grow their own copy of it: a projected row (Record) and a marked,
+// unprojected one (RecordRaw).
+type journalEntry struct {
+	event   Event
+	line    []byte
+	segment uint64
+	offset  int
+	count   int
+	path    string
+}
+
+// prepareJournalLocked is the non-mutating first half of a journal append: every
+// identity, name, limit and rotation decision, plus the exact line and its
+// recorded extent.
+func (s *Store) prepareJournalLocked(collection string, data []byte, unprojected bool) (journalEntry, error) {
 	if s.failed != nil {
-		return s.failed
+		return journalEntry{}, s.failed
 	}
 	if s.lock == nil {
-		return errors.New("run is closed")
+		return journalEntry{}, errors.New("run is closed")
 	}
 	if err := s.checkRunIdentity(); err != nil {
 		s.failed = err
-		return err
+		return journalEntry{}, err
 	}
 	if !namePattern.MatchString(collection) {
-		return errors.New("invalid collection name")
+		return journalEntry{}, errors.New("invalid collection name")
+	}
+	if unprojected && !agentLogCollection(collection) {
+		return journalEntry{}, fmt.Errorf("%w: collection %q is not an agent-log collection", ErrAgentLogRow, collection)
 	}
 	if s.seq >= math.MaxInt64 {
-		return records.ErrLimit
+		return journalEntry{}, records.ErrLimit
 	}
-	event := Event{HostID: s.hostID, Version: 1, Router: s.Router, Run: s.Run, Sequence: s.seq + 1, Time: time.Now().UTC().Format(time.RFC3339Nano), Collection: collection, Data: data}
+	event := Event{HostID: s.hostID, Version: 1, Router: s.Router, Run: s.Run, Sequence: s.seq + 1,
+		Time: time.Now().UTC().Format(time.RFC3339Nano), Collection: collection, Data: data,
+		Unprojected: unprojected}
 	line, err := json.Marshal(event)
 	if err != nil {
-		return err
+		return journalEntry{}, err
 	}
 	line = append(line, '\n')
 	segment, offset, count := s.segment, s.size, s.rawRecords
@@ -460,6 +494,75 @@ func (s *Store) recordLocked(collection string, data []byte) error {
 	}
 	path := filepath.Join(s.Dir, "journal", segmentName(segment)+".jsonl")
 	event.source = &Artifact{Path: path, Offset: int64(offset), Bytes: len(line), SHA256: digest(line)}
+	return journalEntry{event: event, line: line, segment: segment, offset: offset, count: count, path: path}, nil
+}
+
+// commitJournalLocked is the durable second half: the journal directory checks,
+// the append-position check, the write, the two syncs — and only then the
+// in-memory advance and the record sink. On failure it mutates nothing.
+func (s *Store) commitJournalLocked(entry journalEntry) error {
+	err := s.rawRoot.Mkdir("journal", 0700)
+	if errors.Is(err, os.ErrExist) {
+		err = nil
+	}
+	if err == nil {
+		info, e := s.rawRoot.Lstat("journal")
+		if e != nil {
+			err = e
+		} else if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			err = errors.New("journal directory replaced")
+		}
+	}
+	if err == nil {
+		var f *os.File
+		f, err = s.rawRoot.OpenFile(filepath.Join("journal", segmentName(entry.segment)+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+		if err == nil {
+			info, statErr := f.Stat()
+			err = statErr
+			if err == nil && (!info.Mode().IsRegular() || info.Size() != int64(entry.offset)) {
+				err = errors.New("journal append position changed")
+			}
+			if err == nil {
+				var n int
+				n, err = f.Write(entry.line)
+				if err == nil && n != len(entry.line) {
+					err = io.ErrShortWrite
+				}
+			}
+			if err == nil {
+				err = f.Sync()
+			}
+			err = errors.Join(err, f.Close())
+		}
+		if err == nil {
+			err = syncDir(filepath.Dir(entry.path))
+		}
+		if err == nil {
+			err = syncDir(s.Dir)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	s.seq++
+	s.segment = entry.segment
+	s.size = entry.offset + len(entry.line)
+	s.rawRecords = entry.count + 1
+	if s.eventSink != nil {
+		if sinkErr := s.eventSink(s.Run, s.hostID, entry.line); sinkErr != nil && s.sinkError == nil {
+			s.sinkError = sinkErr
+			fmt.Fprintf(os.Stderr, "blesbok: record sink is not receiving events: %v\n", sinkErr)
+		}
+	}
+	return nil
+}
+
+func (s *Store) recordLocked(collection string, data []byte) error {
+	entry, err := s.prepareJournalLocked(collection, data, false)
+	if err != nil {
+		return err
+	}
+	event := entry.event
 	event.projected, err = projectionRow(event)
 	if err != nil {
 		return err
@@ -490,58 +593,9 @@ func (s *Store) recordLocked(collection string, data []byte) error {
 		}
 		return cause
 	}
-	if err = s.rawRoot.Mkdir("journal", 0700); errors.Is(err, os.ErrExist) {
-		err = nil
-	}
-	if err == nil {
-		info, e := s.rawRoot.Lstat("journal")
-		if e != nil {
-			err = e
-		} else if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			err = errors.New("journal directory replaced")
-		}
-	}
-	if err == nil {
-		var f *os.File
-		f, err = s.rawRoot.OpenFile(filepath.Join("journal", segmentName(segment)+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
-		if err == nil {
-			info, statErr := f.Stat()
-			err = statErr
-			if err == nil && (!info.Mode().IsRegular() || info.Size() != int64(offset)) {
-				err = errors.New("journal append position changed")
-			}
-			if err == nil {
-				var n int
-				n, err = f.Write(line)
-				if err == nil && n != len(line) {
-					err = io.ErrShortWrite
-				}
-			}
-			if err == nil {
-				err = f.Sync()
-			}
-			err = errors.Join(err, f.Close())
-		}
-		if err == nil {
-			err = syncDir(filepath.Dir(path))
-		}
-		if err == nil {
-			err = syncDir(s.Dir)
-		}
-	}
-	if err != nil {
+	if err = s.commitJournalLocked(entry); err != nil {
 		s.failed = abort(fmt.Errorf("durable journal failed: %w", err))
 		return s.failed
-	}
-	s.seq++
-	s.segment = segment
-	s.size = offset + len(line)
-	s.rawRecords = count + 1
-	if s.eventSink != nil {
-		if sinkErr := s.eventSink(s.Run, s.hostID, line); sinkErr != nil && s.sinkError == nil {
-			s.sinkError = sinkErr
-			fmt.Fprintf(os.Stderr, "blesbok: record sink is not receiving events: %v\n", sinkErr)
-		}
 	}
 	s.projectedBytes += int64(len(event.projected) + 1)
 	if !records.CollectionFits(len(s.projectionRecords), s.projectionBytes, len(event.projected)) {
@@ -610,6 +664,13 @@ func projectRecordsForCollection(project Projector, base string, events []Event,
 func projectionBodies(base string, events []Event, changed string) (map[string][]byte, error) {
 	groups := map[string][]byte{}
 	for _, event := range events {
+		// A marked row is journal evidence with NO projection target: the leaf file
+		// is written in-process (RecordRaw's caller), and no run-tree collection and
+		// no @events capture row may be derived from it. Its absence here is the
+		// exclusion, so it must be stated here rather than at every call site.
+		if event.Unprojected {
+			continue
+		}
 		line := event.projected
 		if line == nil {
 			rendered, e := projectionRow(event)

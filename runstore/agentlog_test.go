@@ -7,9 +7,19 @@
 package runstore
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -120,4 +130,509 @@ func TestCheckDeclaredLocationsRefusesTheRunIDInEitherMember(t *testing.T) {
 	if project != "blesbok" {
 		t.Fatalf("project = %q", project)
 	}
+}
+
+// captureProjector records every live projection so a test can assert the run
+// tree gained nothing from a marked row.
+type captureProjector struct {
+	paths map[string]string
+	order []string
+}
+
+func newCaptureProjector() *captureProjector {
+	return &captureProjector{paths: map[string]string{}}
+}
+
+func (c *captureProjector) project(relative string, body []byte) error {
+	if _, seen := c.paths[relative]; !seen {
+		c.order = append(c.order, relative)
+	}
+	c.paths[relative] = digest(body)
+	return nil
+}
+
+// journalLines reads every committed journal line of a run, in order.
+func journalLines(t *testing.T, dir string) [][]byte {
+	t.Helper()
+	segments, err := filepath.Glob(filepath.Join(dir, "journal", "*.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(segments)
+	var lines [][]byte
+	for _, segment := range segments {
+		data, err := os.ReadFile(segment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			if len(line) > 0 {
+				lines = append(lines, line)
+			}
+		}
+	}
+	return lines
+}
+
+// journalDataMember returns the exact bytes of one line's `data` member, which is
+// what the digest invariant is stated over.
+func journalDataMember(t *testing.T, line []byte) (Event, json.RawMessage) {
+	t.Helper()
+	var event Event
+	if err := json.Unmarshal(line, &event); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil {
+		t.Fatal(err)
+	}
+	return event, fields["data"]
+}
+
+const fixtureRunID = "20261206T020552Z-d78d0331d2612d23"
+
+func fixtureLeafPath(project string) string {
+	return filepath.Join("/mnt/sassaby", project, "00", "00", "00", "01", project+"-00000001")
+}
+
+// N1: the journal's `data` member and the leaf row's srcDigest are the SAME bytes
+// for a payload carrying every canonicalisation hazard at once.
+func TestCanonicalPayloadIsTheJournalDataMember(t *testing.T) {
+	payload := []byte(`{"text":"a<b>&c","n": 1,"pre":"\u003c","nested":{"z":2,"a":[3,4]}}`)
+	canonical, err := canonicalLeafPayload(identity, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(canonical, []byte(`a\u003cb\u003e\u0026c`)) {
+		t.Fatalf("canonical form is not HTML-escaped: %s", canonical)
+	}
+	if again, err := canonicalLeafPayload(identity, canonical); err != nil || !bytes.Equal(again, canonical) {
+		t.Fatalf("canonicalisation is not idempotent: %s %v", again, err)
+	}
+	store, err := New(t.TempDir(), "atlas", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	seq, journaled, err := store.RecordRaw("provider", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := BuildLeafRow(journaled, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leaf struct {
+		SrcSeq    uint64 `json:"srcSeq"`
+		SrcDigest string `json:"srcDigest"`
+	}
+	if err := json.Unmarshal(row, &leaf); err != nil {
+		t.Fatal(err)
+	}
+	if leaf.SrcSeq != seq {
+		t.Fatalf("leaf row srcSeq %d, journaled %d", leaf.SrcSeq, seq)
+	}
+	lines := journalLines(t, store.Dir)
+	if len(lines) != 1 {
+		t.Fatalf("journal has %d lines, want 1", len(lines))
+	}
+	_, data := journalDataMember(t, lines[0])
+	if leaf.SrcDigest != digest(data) {
+		t.Fatalf("srcDigest %s does not cover the journal's data member %s", leaf.SrcDigest, digest(data))
+	}
+	if bytes.Contains(data, []byte("srcDigest")) || bytes.Contains(data, []byte("srcSeq")) {
+		t.Fatal("provenance leaked into the journal payload")
+	}
+}
+
+// A payload that is not an object, or that carries a name the journal's payload
+// walker interprets, is refused before anything is journaled.
+func TestCanonicalPayloadRefusesWhatTheRowCannotCarry(t *testing.T) {
+	cases := map[string]string{
+		"array":               `[1,2]`,
+		"string":              `"row"`,
+		"payload at top":      `{"payload":{"files":[]}}`,
+		"payload nested":      `{"a":{"payload":{"x":1}}}`,
+		"large_record nested": `{"a":[{"large_record":1}]}`,
+		"srcSeq":              `{"srcSeq":1}`,
+		"srcDigest":           `{"srcDigest":"x"}`,
+		"not json":            `{"a":`,
+	}
+	for label, payload := range cases {
+		if _, err := canonicalLeafPayload(identity, []byte(payload)); err == nil {
+			t.Fatalf("%s payload %s was accepted", label, payload)
+		}
+	}
+}
+
+// The four agent-log collections are journaled marked; nothing else is, in either
+// direction.
+func TestRecordRawIsTheOnlyWayIntoTheAgentLog(t *testing.T) {
+	store, err := New(t.TempDir(), "atlas", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, collection := range AgentLogCollections {
+		if err := store.Record(collection, map[string]any{"a": 1}); err == nil {
+			t.Fatalf("Record accepted the agent-log collection %q", collection)
+		}
+		if _, _, err := store.RecordRaw(collection, []byte(`{"kind":"x"}`)); err != nil {
+			t.Fatalf("RecordRaw refused %q: %v", collection, err)
+		}
+	}
+	if _, _, err := store.RecordRaw("events", []byte(`{"a":1}`)); err == nil {
+		t.Fatal("RecordRaw accepted a run-tree collection")
+	}
+	if _, _, err := store.RecordRaw("lifecycle", []byte(`{"a":1}`)); err == nil {
+		t.Fatal("RecordRaw accepted lifecycle")
+	}
+}
+
+// F11/VO6, live half: a marked row leaves the run tree exactly as it was.
+func TestRecordRawProjectsNothing(t *testing.T) {
+	project := newCaptureProjector()
+	store, err := New(t.TempDir(), "atlas", identity, project.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Record("events", map[string]any{"kind": "initialized"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(project.paths) == 0 {
+		t.Fatal("the control row projected nothing")
+	}
+	before := map[string]string{}
+	for path, sum := range project.paths {
+		before[path] = sum
+	}
+	order := len(project.order)
+	for _, collection := range AgentLogCollections {
+		if _, _, err := store.RecordRaw(collection, []byte(`{"kind":"row"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(project.paths) != len(before) || len(project.order) != order {
+		t.Fatalf("marked rows wrote the run tree: %v", project.paths)
+	}
+	for path, sum := range before {
+		if project.paths[path] != sum {
+			t.Fatalf("%s changed after a marked row", path)
+		}
+	}
+}
+
+// F11/VO6, replay half, and F11c: the inventory replay expects equals the control
+// run's, and a marked row that lost its marker is REFUSED rather than projected.
+func TestReplayExcludesMarkedRowsAndRefusesAMissingMarker(t *testing.T) {
+	base := t.TempDir()
+	withLog, err := New(filepath.Join(base, "with"), "atlas", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := withLog.Record("events", map[string]any{"kind": "initialized"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, collection := range AgentLogCollections {
+		if _, _, err := withLog.RecordRaw(collection, []byte(`{"kind":"row"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := withLog.Record("events", map[string]any{"kind": "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	logDir := withLog.Dir
+	if err := withLog.Close(); err != nil {
+		t.Fatal(err)
+	}
+	control, err := New(filepath.Join(base, "control"), "atlas", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := control.Record("events", map[string]any{"kind": "initialized"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.Record("events", map[string]any{"kind": "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	controlDir := control.Dir
+	if err := control.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replayTree := func(dir string) *memoryReplayDestination {
+		destination := &memoryReplayDestination{rows: map[string][]byte{}}
+		if err := Replay(dir, destination); err != nil {
+			t.Fatalf("replay %s: %v", dir, err)
+		}
+		return destination
+	}
+	fromLog, fromControl := replayTree(logDir), replayTree(controlDir)
+	// The run NAME differs between the two runs, so compare the collection
+	// inventory by suffix: the marked run must produce no collection the control
+	// run did not.
+	for path := range fromLog.rows {
+		if strings.Contains(path, "/@provider") || strings.Contains(path, "/@liveness") ||
+			strings.Contains(path, "/@session") || strings.Contains(path, "/@summary") {
+			t.Fatalf("replay published an agent-log collection: %s", path)
+		}
+	}
+	if len(fromLog.rows) != len(fromControl.rows) {
+		t.Fatalf("marked run published %d files, control %d", len(fromLog.rows), len(fromControl.rows))
+	}
+	// The @events stream carries no marked row.
+	for path, body := range fromLog.rows {
+		if !strings.HasSuffix(path, "@events") {
+			continue
+		}
+		for _, word := range AgentLogCollections {
+			if bytes.Contains(body, []byte(`"collection":"`+word+`"`)) {
+				t.Fatalf("@events carries a %s row: %s", word, body)
+			}
+		}
+	}
+	// The mutation: drop the marker from one marked line and replay must refuse.
+	segments, err := filepath.Glob(filepath.Join(logDir, "journal", "*.jsonl"))
+	if err != nil || len(segments) == 0 {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(segments[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := bytes.Replace(data, []byte(`,"unprojected":true`), nil, 1)
+	if bytes.Equal(mutated, data) {
+		t.Fatal("no marker to remove")
+	}
+	if err := os.WriteFile(segments[0], mutated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	destination := &memoryReplayDestination{rows: map[string][]byte{}}
+	if err := Replay(logDir, destination); err == nil {
+		t.Fatal("replay accepted a marked row that lost its marker")
+	}
+}
+
+// D7: one append, one row, one file. Two appends leave two lines and never a
+// second file.
+func TestAppendCollectionAppendsOneRowPerWrite(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "mount")
+	leaf := filepath.Join(root, "blesbok", "00", "00", "00", "01", "blesbok-00000001")
+	if err := os.MkdirAll(leaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	first, err := BuildLeafRow([]byte(`{"a":1}`), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := BuildLeafRow([]byte(`{"a":2}`), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range [][]byte{first, second} {
+		if err := AppendCollection(root, leaf, "provider", row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(leaf, "@provider[_count]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("append wrote %d lines, want 2: %q", len(lines), data)
+	}
+	if !bytes.Equal(lines[0], first) || !bytes.Equal(lines[1], second) {
+		t.Fatalf("appended bytes are not the rows: %q", data)
+	}
+	entries, err := os.ReadDir(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("append created %d files, want one collection file", len(entries))
+	}
+}
+
+func TestAppendCollectionRefuses(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "mount")
+	leaf := filepath.Join(root, "blesbok", "00", "00", "00", "01", "blesbok-00000001")
+	if err := os.MkdirAll(leaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	good, err := BuildLeafRow([]byte(`{"a":1}`), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		root, leaf, collection string
+		row                    []byte
+	}{
+		"unknown collection": {"", "", "events", good},
+		"relative root":      {"mount", leaf, "provider", good},
+		"leaf outside root":  {"", filepath.Join(t.TempDir(), "elsewhere"), "provider", good},
+		"collection in leaf": {"", filepath.Join(root, "@provider", "00"), "provider", good},
+		"non-canonical row":  {"", "", "provider", []byte(`{"b":1, "a":2}`)},
+		"two rows in one":    {"", "", "provider", append(append([]byte(nil), good...), good...)},
+		"empty row":          {"", "", "provider", nil},
+	}
+	for label, tc := range cases {
+		caseRoot, caseLeaf := root, leaf
+		if tc.root != "" {
+			caseRoot = tc.root
+		}
+		if tc.leaf != "" {
+			caseLeaf = tc.leaf
+		}
+		if err := AppendCollection(caseRoot, caseLeaf, tc.collection, tc.row); err == nil {
+			t.Fatalf("%s was accepted", label)
+		}
+	}
+}
+
+// F13/VO8: the record sink receives marked rows verbatim, in commit order, with
+// contiguous sequences, and each marked line carries no projection target and
+// exactly its kind's member set.
+func TestRecordSinkForwardsMarkedRowsVerbatim(t *testing.T) {
+	var mu sync.Mutex
+	var batches []EventBatch
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		var batch EventBatch
+		if err := json.Unmarshal(body, &batch); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		batches = append(batches, batch)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	emitter, err := SinkEventEmitter(SinkConfig{Endpoint: server.URL, RetryDelay: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(t.TempDir(), "atlas", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetEventSink(emitter)
+	if err := store.Record("events", map[string]any{"kind": "initialized"}); err != nil {
+		t.Fatal(err)
+	}
+	row := ProviderFinishRow{RowHeader: NewRowHeader(time.Now()), Kind: "finish", ReqID: "req-1",
+		Chars:    ClassChars{Reasoning: 3, Content: 5, ToolArgs: 7},
+		Terminal: TerminalSummary{Kind: "stop", Source: "provider"}}
+	if err := row.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.RecordRaw("provider", payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record("events", map[string]any{"kind": "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 3 {
+		t.Fatalf("sink received %d batches, want 3", len(batches))
+	}
+	for index, batch := range batches {
+		if batch.Version != EventStreamVersion {
+			t.Fatalf("batch %d version %d", index, batch.Version)
+		}
+		if batch.Bytes != len(batch.Events) || batch.SHA256 != digest([]byte(batch.Events)) {
+			t.Fatalf("batch %d digest does not cover its events", index)
+		}
+		var event Event
+		if err := json.Unmarshal([]byte(batch.Events), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Sequence != uint64(index+1) {
+			t.Fatalf("batch %d carries sequence %d, want %d", index, event.Sequence, index+1)
+		}
+	}
+	marked := batches[1].Events
+	if !strings.Contains(marked, `"unprojected":true`) {
+		t.Fatalf("marked line carries no marker: %s", marked)
+	}
+	if !noProjectionTarget(t, []byte(marked)) {
+		t.Fatalf("marked line carries a projection target: %s", marked)
+	}
+	var decoded struct {
+		Collection string                     `json:"collection"`
+		Data       map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(marked), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !agentLogCollection(decoded.Collection) {
+		t.Fatalf("marked line collection %q", decoded.Collection)
+	}
+	want := []string{"at", "chars", "kind", "reqId", "terminal", "v"}
+	var got []string
+	for key := range decoded.Data {
+		got = append(got, key)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("finish row members %v, want %v", got, want)
+	}
+}
+
+// noProjectionTarget is the D4d(d) predicate: no `/`-separated component of any
+// string in the line begins with `@`, and none equals the run id unless it is
+// final. The run id is read out of the same line, so no external path knowledge
+// is needed.
+func noProjectionTarget(t *testing.T, line []byte) bool {
+	t.Helper()
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(line, &document); err != nil {
+		t.Fatal(err)
+	}
+	var run string
+	if err := json.Unmarshal(document["run"], &run); err != nil {
+		t.Fatal(err)
+	}
+	runID := filepath.Base(run)
+	var value any
+	if err := json.Unmarshal(line, &value); err != nil {
+		t.Fatal(err)
+	}
+	clean := true
+	var visit func(any)
+	visit = func(node any) {
+		switch typed := node.(type) {
+		case map[string]any:
+			for _, child := range typed {
+				visit(child)
+			}
+		case []any:
+			for _, child := range typed {
+				visit(child)
+			}
+		case string:
+			components := strings.Split(typed, "/")
+			for index, component := range components {
+				if strings.HasPrefix(component, "@") {
+					clean = false
+				}
+				if component == runID && index != len(components)-1 {
+					clean = false
+				}
+			}
+		}
+	}
+	visit(value)
+	return clean
 }
