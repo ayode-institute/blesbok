@@ -603,7 +603,7 @@ read-modify-write fallback:
 |---|---|
 | `@provider` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
 | `@liveness` | state, verdict, `sinceStart` counters, completed turns, idle milliseconds, lost writes, live-link state |
-| `@session` | `ready` (issue, leaf, `sassabyRoot`, coverage, model, step, instance, instruction digest, environment variable NAMES) and `stop` (reason, exit code, wall time, lost writes) |
+| `@session` | `ready` (issue, leaf, `sassabyRoot`, coverage, step, instance, instruction digest, environment variable NAMES) and `stop` (reason, exit code, wall time, lost writes) |
 | `@summary` | one row per turn boundary: characters, tokens when reported, the longest gap, the verdict |
 
 `v` and `at` (RFC 3339 UTC) open every row, and the leaf row adds `srcSeq` and

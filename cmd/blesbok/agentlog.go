@@ -63,7 +63,6 @@ type agentLogOptions struct {
 	issue        int64
 	instance     string
 	step         string
-	model        string
 	pid          int
 	idleTimeout  time.Duration
 	root         string // resolved Sassaby mount root
@@ -259,7 +258,6 @@ func (l *agentLog) ready() error {
 		Issue:             l.options.issue,
 		Leaf:              l.leaf,
 		Covers:            runstore.RowCoverNames(),
-		Model:             l.options.model,
 		Step:              l.options.step,
 		Instance:          l.options.instance,
 		InstructionDigest: l.instruction,

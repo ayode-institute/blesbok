@@ -348,7 +348,12 @@ installed binaries were left untouched.
 5. **`-agent-session` is not implemented.** D11's closed row schema has no member
    for a session id, and F13 asserts each row's member set exactly; adding one
    would break that assertion. The flag returns with a schema revision.
-6. **`-agent-model` is emitted only when supplied.** D5 allows inferring the
-   role's configured model; the row marks `model` optional and this change does
-   not resolve a choice at launch (which for a `price` role would contact the
-   provider catalogs).
+6. **`-agent-model` and the ready row's `model` are REMOVED.** D5 allowed a
+   declared model, inferred from the role's config when the flag was absent. A
+   declared value that can disagree with the model an attempt actually resolved is
+   a source of error, not a label: a fallback serves a different provider/model,
+   and the declaration would then be wrong exactly when the run was interesting.
+   The model is recorded where it is MEASURED — the resolved `model` on each
+   `@provider` attempt row, and the provider's own terminal frame — and nowhere
+   else. A launcher that needs to record what it launched with keeps that in its
+   own launch record.
