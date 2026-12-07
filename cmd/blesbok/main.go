@@ -111,8 +111,9 @@ func run(args []string) error {
 	agentLeaf := flags.String("agent-leaf", "", "absolute issue leaf inside the Sassaby mount; enables agent-log mode")
 	agentIssue := flags.Int64("agent-issue", 0, "issue this agent instance serves (agent-log mode)")
 	agentInstance := flags.String("agent-instance", "", "instance id of this agent (agent-log mode)")
-	agentPID := flags.Int("agent-pid", 0, "pid of the agent process this gateway serves (agent-log mode)")
+	agentPID := flags.Int("agent-pid", 0, "pid of the agent process this gateway serves (agent-log mode; omit to accept it after startup)")
 	agentStep := flags.String("agent-step", "", "route step this agent is executing (agent-log mode)")
+	agentTokenEnv := flags.String("agent-token-env", "", "environment variable holding the bearer token that may declare a deferred agent identity (agent-log mode)")
 	agentIdle := flags.Duration("agent-idle-timeout", agentLogDefaultIdleTimeout, "silence after which the instance is idle and its verdict stalled (agent-log mode)")
 	instructions := flags.String("instructions", "", "required instruction-bundle manifest (serve mode)")
 	stateRoot := flags.String("state-root", "", "persistent root containing raw and sassaby trees")
@@ -154,10 +155,22 @@ func run(args []string) error {
 	}
 	agentLogs := agentLogOptions{
 		leaf: *agentLeaf, issue: *agentIssue, instance: *agentInstance, step: *agentStep,
-		pid: *agentPID, idleTimeout: *agentIdle,
+		pid: *agentPID, parentPID: *parentPID, idleTimeout: *agentIdle,
 		instructions: *instructions,
 	}
+	if *agentTokenEnv != "" {
+		agentLogs.controlToken = os.Getenv(*agentTokenEnv)
+	}
 	if agentLogs.enabled() {
+		// The deferred-identity launch is handed the leaf alone; the issue it
+		// serves is the number the supplied address already carries.
+		if agentLogs.issue == 0 && attribution.IssueNumber == 0 {
+			issue, leafErr := runstore.LeafIssue(agentLogs.leaf)
+			if leafErr != nil {
+				return leafErr
+			}
+			agentLogs.issue = issue
+		}
 		// ONE instance serves exactly ONE issue. Two different issues are a caller
 		// bug, and no issue at all is an unattributable log, so both are refused
 		// before the router exists and before any write.
@@ -166,7 +179,7 @@ func run(args []string) error {
 			return err
 		}
 		agentLogs.issue = issue
-		names := []string{*tokenEnv, *recordSinkTokenEnv, defaultTokenEnv, alternateTokenEnv}
+		names := []string{*tokenEnv, *recordSinkTokenEnv, *agentTokenEnv, defaultTokenEnv, alternateTokenEnv}
 		names = append(names, strings.Split(*redactEnv, ",")...)
 		for _, provider := range cfg.Providers {
 			names = append(names, provider.APIKeyEnv)
@@ -546,6 +559,11 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 	var handler http.Handler = server.Handler()
 	if audit != nil {
 		handler = audit.handler(handler)
+	}
+	// The gate is outermost, so an undeclared agent cannot reach the audit
+	// handler, the router, the health check or any future route either.
+	if agent != nil && agent.Deferred() {
+		handler = agent.gate(handler)
 	}
 	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second}
 

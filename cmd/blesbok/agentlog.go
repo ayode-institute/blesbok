@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +57,15 @@ const (
 // failure that refuses a launch instead of being counted.
 var ErrAgentLogClaim = errors.New("agent-log: live claim refused")
 
+// The deferred-identity declaration is the only transition that opens the
+// gateway. Its refusals are classified so the launcher can tell a malformed
+// identity from a process that is not its own from a conflict.
+var (
+	ErrAgentIdentity = errors.New("agent-log: agent identity refused")
+	ErrAgentNotOwned = errors.New("agent-log: agent process is not a descendant of the launcher")
+	ErrAgentConflict = errors.New("agent-log: agent identity already declared")
+)
+
 // agentLogOptions is the identity a launch declares. Every field is EXPLICIT: an
 // empty leaf means agent-log mode is off, not that a leaf should be computed.
 type agentLogOptions struct {
@@ -64,6 +74,8 @@ type agentLogOptions struct {
 	instance     string
 	step         string
 	pid          int
+	parentPID    int
+	controlToken string
 	idleTimeout  time.Duration
 	root         string // resolved Sassaby mount root
 	envNames     []string
@@ -87,10 +99,20 @@ func (o agentLogOptions) validate() error {
 		missing = append(missing, "-agent-step")
 	}
 	if o.pid <= 0 {
-		missing = append(missing, "-agent-pid")
+		// Deferred identity: the agent does not exist yet. The gateway starts
+		// closed and accepts the pid only from the launcher, whose process tree
+		// it can verify. Without both a verifier root and a control credential
+		// there is no one to accept it from, so the launch is refused here rather
+		// than serving a gateway that can never open.
+		if o.parentPID <= 0 {
+			missing = append(missing, "-parent-pid (deferred agent identity)")
+		}
+		if len(o.controlToken) < 16 {
+			missing = append(missing, "-agent-token-env with a token of at least 16 bytes")
+		}
 	}
 	if o.issue <= 0 {
-		missing = append(missing, "-agent-issue (or -attribution-issue)")
+		missing = append(missing, "-agent-issue (or -attribution-issue, or a leaf that carries it)")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("agent-log mode is on (-agent-leaf) but %s %s required",
@@ -160,6 +182,13 @@ type agentLog struct {
 	now      func() time.Time
 	procRoot string
 
+	// deferred is true when the launch did not know the agent pid yet. The
+	// gateway starts closed and opens only after DeclareAgent succeeds.
+	deferred bool
+	// parent is the launcher identity the deferred agent must descend from.
+	// It is read once at startup and never changes.
+	parent modelrouter.ProducerIdentity
+
 	mu         sync.Mutex
 	windows    map[string]*deltaWindow
 	chars      runstore.ClassChars
@@ -168,6 +197,13 @@ type agentLog struct {
 	lastGrowth time.Time
 	startedAt  time.Time
 	turns      int
+	// The agent process identity is declared after startup in deferred mode, and
+	// is fixed once accepted. ticks==0 is the legacy immediate-pid launch, whose
+	// liveness check is /proc existence rather than a recorded identity.
+	declared bool
+	pid      int
+	pidTicks uint64
+	pidBoot  string
 	// progressSource reads the gateway scope's own content sequence: the row
 	// reports what the registry measured instead of recomputing it.
 	progressSource func() uint64
@@ -219,6 +255,19 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		stop:        make(chan struct{}),
 		sample:      make(chan struct{}, 1),
 		done:        make(chan struct{}),
+	}
+	if options.pid > 0 {
+		// The legacy immediate declaration: the pid was supplied at launch and
+		// there is nothing to gate.
+		log.declared = true
+		log.pid = options.pid
+	} else {
+		log.deferred = true
+		parent, parentErr := modelrouter.ReadProducerIdentity(log.procRoot, options.parentPID)
+		if parentErr != nil {
+			return nil, fmt.Errorf("agent-log deferred identity: read launcher %d: %w", options.parentPID, parentErr)
+		}
+		log.parent = parent
 	}
 	log.lastGrowth = log.startedAt
 	log.link, err = filepath.Abs(log.link)
@@ -535,14 +584,148 @@ func (l *agentLog) verdictNow(now time.Time) string {
 	return verdictFor(alive, state, idle, l.options.idleTimeout)
 }
 
-// processAlive reports whether the agent pid still exists. A /proc entry is the
-// cheapest honest answer; a pid that cannot be read is NOT assumed dead.
+// Declared reports whether the agent identity has been accepted. It is the gate
+// the HTTP handler consults before every request.
+func (l *agentLog) Declared() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.declared
+}
+
+// Deferred reports whether this instance started without a pid and therefore
+// carries the declaration endpoint. A launch that supplied -agent-pid has nothing
+// to wait for.
+func (l *agentLog) Deferred() bool { return l.deferred }
+
+// processAlive reports whether the agent process is still the process that was
+// declared. Before a deferred declaration the answer is "alive": the agent has
+// not started, and a pid-less record is not evidence of death.
+//
+// A declared identity is compared by (pid, start ticks, boot id), not by /proc
+// existence: a recycled pid must never be read as the same agent. The legacy
+// immediate-pid launch has no ticks, so it keeps the /proc-existence rule and
+// treats an unreadable entry as alive, as before.
 func (l *agentLog) processAlive() bool {
-	if l.options.pid <= 0 {
+	l.mu.Lock()
+	declared, pid, ticks, boot := l.declared, l.pid, l.pidTicks, l.pidBoot
+	l.mu.Unlock()
+	if !declared || pid <= 0 {
 		return true
 	}
-	_, err := os.Stat(filepath.Join(l.procRoot, fmt.Sprintf("%d", l.options.pid)))
-	return err == nil || !errors.Is(err, os.ErrNotExist)
+	if ticks == 0 {
+		_, err := os.Stat(filepath.Join(l.procRoot, fmt.Sprintf("%d", pid)))
+		return err == nil || !errors.Is(err, os.ErrNotExist)
+	}
+	current, err := modelrouter.ReadProducerIdentity(l.procRoot, pid)
+	if err != nil {
+		// A vanished process is dead; an unreadable one is not evidence.
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	return current.StartTicks == ticks && current.BootID == boot
+}
+
+// DeclareAgent accepts the agent identity after startup. It is the one
+// transition that opens the gateway gate, and it refuses a pid that is not a
+// descendant of the launcher that started this gateway. The identity is fixed
+// once accepted: the same declaration is idempotent, a different one conflicts.
+func (l *agentLog) DeclareAgent(identity modelrouter.ProducerIdentity) error {
+	if !l.deferred {
+		return fmt.Errorf("%w: this launch supplied -agent-pid", ErrAgentIdentity)
+	}
+	if identity.PID <= 0 || identity.StartTicks == 0 || strings.TrimSpace(identity.BootID) == "" {
+		return fmt.Errorf("%w: pid, start ticks and boot id are required", ErrAgentIdentity)
+	}
+	l.mu.Lock()
+	if l.declared {
+		same := l.pid == identity.PID && l.pidTicks == identity.StartTicks && l.pidBoot == identity.BootID
+		declaredPID := l.pid
+		l.mu.Unlock()
+		if same {
+			return nil
+		}
+		return fmt.Errorf("%w: this instance already declared pid %d", ErrAgentConflict, declaredPID)
+	}
+	l.mu.Unlock()
+	if err := l.verifyAgent(identity); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.declared {
+		if l.pid == identity.PID && l.pidTicks == identity.StartTicks && l.pidBoot == identity.BootID {
+			return nil
+		}
+		return fmt.Errorf("%w: this instance already declared pid %d", ErrAgentConflict, l.pid)
+	}
+	l.pid, l.pidTicks, l.pidBoot = identity.PID, identity.StartTicks, identity.BootID
+	l.declared = true
+	return nil
+}
+
+// verifyAgent compares the declared identity with the process table and proves
+// the process is a descendant of the launcher identity read at startup. Ancestry
+// is walked from the agent's ppid upward; the agent may be a grandchild (the
+// launcher's guardian process sits between them).
+func (l *agentLog) verifyAgent(identity modelrouter.ProducerIdentity) error {
+	if l.parent.PID <= 0 {
+		return fmt.Errorf("%w: no launcher identity to verify against", ErrAgentIdentity)
+	}
+	if identity.PID == l.parent.PID {
+		return fmt.Errorf("%w: the pid is the launcher, not its agent", ErrAgentNotOwned)
+	}
+	current, err := modelrouter.ReadProducerIdentity(l.procRoot, identity.PID)
+	if err != nil {
+		return fmt.Errorf("%w: read pid %d: %v", ErrAgentIdentity, identity.PID, err)
+	}
+	if current.StartTicks != identity.StartTicks || current.BootID != identity.BootID {
+		return fmt.Errorf("%w: pid %d is not the process the declaration names", ErrAgentIdentity, identity.PID)
+	}
+	pid := identity.PID
+	for depth := 0; depth < 64; depth++ {
+		parent, err := processParent(l.procRoot, pid)
+		if err != nil {
+			return fmt.Errorf("%w: walk pid %d: %v", ErrAgentIdentity, pid, err)
+		}
+		if parent == l.parent.PID {
+			launcher, err := modelrouter.ReadProducerIdentity(l.procRoot, parent)
+			if err != nil {
+				return fmt.Errorf("%w: read launcher %d: %v", ErrAgentIdentity, parent, err)
+			}
+			if launcher.StartTicks != l.parent.StartTicks || launcher.BootID != l.parent.BootID {
+				return fmt.Errorf("%w: the launcher identity changed", ErrAgentIdentity)
+			}
+			return nil
+		}
+		if parent <= 1 || parent == pid {
+			break
+		}
+		pid = parent
+	}
+	return fmt.Errorf("%w: pid %d is not a descendant of launcher %d", ErrAgentNotOwned, identity.PID, l.parent.PID)
+}
+
+// processParent returns field 4 (ppid) of /proc/<pid>/stat. The comm field is
+// parenthesised and may contain spaces or parentheses, so parsing starts after
+// the last ")".
+func processParent(procRoot string, pid int) (int, error) {
+	data, err := os.ReadFile(filepath.Join(procRoot, fmt.Sprintf("%d", pid), "stat"))
+	if err != nil {
+		return 0, err
+	}
+	line := string(data)
+	end := strings.LastIndex(line, ")")
+	if end < 0 {
+		return 0, errors.New("malformed stat")
+	}
+	fields := strings.Fields(line[end+1:])
+	if len(fields) < 2 {
+		return 0, errors.New("short stat")
+	}
+	parent, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, errors.New("non-numeric ppid")
+	}
+	return parent, nil
 }
 
 // Sample recomputes the state and emits one liveness row. It is called on the

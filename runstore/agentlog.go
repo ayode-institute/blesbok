@@ -86,6 +86,33 @@ func CheckLeaf(leaf string) (string, error) {
 	return project, nil
 }
 
+// LeafIssue returns the issue number encoded in a declared leaf's final name.
+//
+// The leaf is supplied, never computed: this reads the number the address
+// already carries, after the same shape check an append performs. It exists so
+// the deferred-identity launch can be told the leaf alone and still name the
+// issue its rows serve.
+func LeafIssue(leaf string) (int64, error) {
+	if _, err := CheckLeaf(leaf); err != nil {
+		return 0, err
+	}
+	parts := strings.Split(strings.TrimPrefix(leaf, string(filepath.Separator)), string(filepath.Separator))
+	tail := parts[len(parts)-6:]
+	name := filepath.Base(leaf)
+	suffix := name[len(name)-8:]
+	// The four shards and the final name are the same number split two ways. A
+	// well-shaped leaf whose halves disagree is not the address function's
+	// output, so it is refused rather than read as one of them.
+	if strings.Join(tail[1:5], "") != suffix {
+		return 0, fmt.Errorf("%w: leaf %q carries shards that disagree with its name", ErrAgentLogLocation, leaf)
+	}
+	issue, err := strconv.ParseInt(suffix, 10, 64)
+	if err != nil || issue <= 0 {
+		return 0, fmt.Errorf("%w: leaf %q carries no positive issue number", ErrAgentLogLocation, leaf)
+	}
+	return issue, nil
+}
+
 // CheckMountRoot validates the Sassaby mount root against the leaf's project and this run's
 // id. `leaf` is passed only so the project-bound final component can be recognised; the root
 // itself carries no leaf.

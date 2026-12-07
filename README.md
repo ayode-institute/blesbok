@@ -593,7 +593,26 @@ absent `-agent-leaf` is the OFF state, exactly as attribution is opt-in. Nothing
 else is inferred: an incomplete identity is refused before the router starts, and
 one instance serves exactly one issue (an `-agent-issue` that disagrees with
 `-attribution-issue`, or an agent log with no issue at all, is refused with no
-write).
+write). When neither issue flag is given, the issue is the number the supplied
+leaf's final eight digits carry, and its four shards must agree with that name.
+
+A launcher that cannot know the pid at startup omits `-agent-pid` and passes
+`-agent-token-env NAME`, the environment variable holding a control credential.
+The gateway then starts **CLOSED**: the ready file is written (the launcher needs
+the URL to start the agent), but every route except `POST /v1/agent` answers 503.
+The launcher declares the agent once it exists:
+
+```json
+{"version":1,"pid":3172090,"start_ticks":"257549173","boot_id":"…"}
+```
+
+The declaration is accepted only with the control credential (which is not the
+gateway bearer token OpenCode holds) and only for a process that is a descendant
+of `-parent-pid`, with the declared start ticks and boot id matching
+`/proc/<pid>/stat` and the boot id. The identity is fixed once accepted: the same
+declaration is idempotent, a different pid is a conflict. The recorded identity,
+not bare `/proc` existence, is what `@liveness` later uses for `alive`/`dead`, so
+a reused pid cannot be read as the same agent.
 
 Four collections are published, each **one Sassaby file appended through the
 mount's own `[_count]` selector** — never a directory of record segments, never a

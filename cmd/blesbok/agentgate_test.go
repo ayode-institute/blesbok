@@ -1,0 +1,194 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ayode-institute/blesbok/modelrouter"
+)
+
+func deferredAgentFixture(t *testing.T) *agentLog {
+	t.Helper()
+	options, store := agentLogFixture(t)
+	options.pid = 0
+	options.parentPID = os.Getpid()
+	options.controlToken = strings.Repeat("k", 32)
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return log
+}
+
+func childIdentity(t *testing.T) (*exec.Cmd, modelrouter.ProducerIdentity) {
+	t.Helper()
+	command := exec.Command("/bin/sleep", "30")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+	})
+	identity, err := modelrouter.ReadProducerIdentity("", command.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return command, identity
+}
+
+// The deferred launch starts closed, accepts its own agent, and refuses a pid
+// that is not a descendant of the launcher.
+func TestDeferredAgentIdentityAcceptsOnlyTheLaunchersProcess(t *testing.T) {
+	log := deferredAgentFixture(t)
+	if log.Declared() {
+		t.Fatal("a deferred launch reported a declared agent")
+	}
+	if !log.processAlive() {
+		t.Fatal("a deferred launch reported the not-yet-started agent dead")
+	}
+	command, identity := childIdentity(t)
+
+	// The launcher itself is not its own agent.
+	if err := log.DeclareAgent(modelrouter.ProducerIdentity{PID: os.Getpid(),
+		StartTicks: 1, BootID: identity.BootID}); !errors.Is(err, ErrAgentIdentity) && !errors.Is(err, ErrAgentNotOwned) {
+		t.Fatalf("the launcher pid was not refused: %v", err)
+	}
+
+	if err := log.DeclareAgent(identity); err != nil {
+		t.Fatalf("a child of the launcher was refused: %v", err)
+	}
+	if !log.Declared() || !log.processAlive() {
+		t.Fatal("the accepted agent is not the live declared process")
+	}
+	// Same identity is idempotent; a different one is a conflict.
+	if err := log.DeclareAgent(identity); err != nil {
+		t.Fatalf("the same declaration was not idempotent: %v", err)
+	}
+	sibling, siblingIdentity := childIdentity(t)
+	if err := log.DeclareAgent(siblingIdentity); !errors.Is(err, ErrAgentConflict) {
+		t.Fatalf("a second agent was accepted: %v", err)
+	}
+	_ = sibling
+
+	if err := command.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = command.Wait()
+	deadline := time.Now().Add(2 * time.Second)
+	for log.processAlive() {
+		if time.Now().After(deadline) {
+			t.Fatal("the killed agent still read as alive")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// The process identity is compared, not just the pid: a declaration whose ticks
+// do not name the process is refused.
+func TestDeferredAgentIdentityRefusesAChangedProcess(t *testing.T) {
+	log := deferredAgentFixture(t)
+	_, identity := childIdentity(t)
+	identity.StartTicks++
+	if err := log.DeclareAgent(identity); !errors.Is(err, ErrAgentIdentity) {
+		t.Fatalf("a changed start time was accepted: %v", err)
+	}
+}
+
+// The closed gateway answers only the declaration route until the identity is
+// accepted; the declaration credential is not the gateway token.
+func TestDeferredGateRefusesEverythingUntilDeclared(t *testing.T) {
+	log := deferredAgentFixture(t)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "gateway")
+	})
+	gate := log.gate(next)
+	_, identity := childIdentity(t)
+
+	request := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var reader io.Reader
+		if body != nil {
+			encoded, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader = bytes.NewReader(encoded)
+		}
+		r := httptest.NewRequest(method, path, reader)
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		gate.ServeHTTP(w, r)
+		return w
+	}
+
+	if w := request("GET", "/v1/models", "", nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a closed gateway answered a model request with %d", w.Code)
+	}
+	if w := request("POST", agentDeclarationPath, "wrong-token", identity); w.Code != http.StatusUnauthorized {
+		t.Fatalf("a bad declaration token answered %d", w.Code)
+	}
+	if w := request("POST", agentDeclarationPath, log.options.controlToken, map[string]any{"version": 1}); w.Code != http.StatusBadRequest {
+		t.Fatalf("an incomplete declaration answered %d", w.Code)
+	}
+	declaration := map[string]any{
+		"version": 1, "pid": identity.PID,
+		"start_ticks": formatTicks(identity.StartTicks), "boot_id": identity.BootID,
+	}
+	if w := request("POST", agentDeclarationPath, log.options.controlToken, declaration); w.Code != http.StatusNoContent {
+		t.Fatalf("a valid declaration answered %d: %s", w.Code, w.Body.String())
+	}
+	if w := request("POST", agentDeclarationPath, log.options.controlToken, declaration); w.Code != http.StatusNoContent {
+		t.Fatalf("the same declaration was not idempotent: %d", w.Code)
+	}
+	if w := request("GET", "/v1/models", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("the open gateway answered a model request with %d", w.Code)
+	}
+	if w := request("GET", agentDeclarationPath, "", nil); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("a GET declaration answered %d", w.Code)
+	}
+}
+
+// formatTicks renders the /proc token the way the launcher sends it.
+func formatTicks(ticks uint64) string {
+	return strconv.FormatUint(ticks, 10)
+}
+
+// A deferred launch without a credential or a verifier root is refused before
+// any state exists.
+func TestDeferredAgentLaunchNeedsTokenAndParent(t *testing.T) {
+	options, _ := agentLogFixture(t)
+	options.pid = 0
+	options.parentPID = os.Getpid()
+	options.controlToken = ""
+	if err := options.validate(); err == nil {
+		t.Fatal("a deferred launch without a control token was accepted")
+	}
+	options.controlToken = strings.Repeat("k", 32)
+	options.parentPID = 0
+	if err := options.validate(); err == nil {
+		t.Fatal("a deferred launch without a launcher pid was accepted")
+	}
+	options.parentPID = os.Getpid()
+	if err := options.validate(); err != nil {
+		t.Fatalf("a complete deferred launch was refused: %v", err)
+	}
+}

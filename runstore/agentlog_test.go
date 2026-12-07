@@ -113,6 +113,25 @@ func TestCheckLeafRefusesWhatIsNotALeaf(t *testing.T) {
 	}
 }
 
+// The deferred-identity launch is given the leaf and nothing else; the issue it
+// serves is the number the supplied address already carries.
+func TestLeafIssueReadsTheNumberTheAddressCarries(t *testing.T) {
+	issue, err := LeafIssue(fixtureLeaf)
+	if err != nil || issue != 1 {
+		t.Fatalf("LeafIssue(%q) = %d, %v; want 1", fixtureLeaf, issue, err)
+	}
+	for _, leaf := range []string{
+		"blesbok/00/00/00/01/blesbok-00000001",
+		"/mnt/sassaby/blesbok/00/00/00/01/blesbok-00000000",
+		"/mnt/sassaby/blesbok/00/00/00/02/blesbok-00000001",
+		"/mnt/sassaby/blesbok/00/00/00/01/blesbok-00000001/extra",
+	} {
+		if _, err := LeafIssue(leaf); err == nil {
+			t.Fatalf("LeafIssue(%q) accepted a non-leaf", leaf)
+		}
+	}
+}
+
 // The run id is a property of the run, so only the pair can be judged: a leaf that carries
 // the run id as a non-final component is the run tree wearing a leaf's shape.
 func TestCheckDeclaredLocationsRefusesTheRunIDInEitherMember(t *testing.T) {
