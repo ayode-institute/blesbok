@@ -452,6 +452,37 @@ func TestAgentLogWindowsSumToTheFinishRow(t *testing.T) {
 	if chars.Content != 6 || chars.Reasoning != 0 {
 		t.Fatalf("finish chars %+v do not match req-1's windows (6 content, 0 reasoning)", chars)
 	}
+	// The OTHER request's finish row carries its five reasoning characters, which
+	// is what makes the per-request scoping above a measurement rather than an
+	// artefact of there being only one request.
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-2", Route: "vercel/a", Model: "m", Terminal: "done"})
+	// F11: the liveness row's sinceStart counters are the same measurement, so at
+	// stop they equal the sum of every finish row's characters.
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	liveness := leafRows(t, log.leaf, "liveness")
+	sinceStart := liveness[len(liveness)-1]["sinceStart"]
+	var counters struct {
+		Content   int64 `json:"contentChars"`
+		Reasoning int64 `json:"reasoningChars"`
+	}
+	if err := json.Unmarshal(sinceStart, &counters); err != nil {
+		t.Fatal(err)
+	}
+	if counters.Content != 6 || counters.Reasoning != 5 {
+		t.Fatalf("sinceStart %+v does not equal the finish rows' totals (6 content, 5 reasoning)", counters)
+	}
+	// One summary row per turn boundary, numbered in order.
+	summaries := leafRows(t, log.leaf, "summary")
+	if len(summaries) != 2 {
+		t.Fatalf("summary rows = %d, want one per turn", len(summaries))
+	}
+	for index, summary := range summaries {
+		if turn := rowInt(t, summary, "turn"); turn != int64(index+1) {
+			t.Fatalf("summary %d turn = %d", index, turn)
+		}
+	}
 	var terminal struct {
 		Kind   string `json:"kind"`
 		Source string `json:"source"`
@@ -493,5 +524,28 @@ func TestAgentLogCountsAFrameOnceAndAFrameIsStillAFrame(t *testing.T) {
 	}
 	if deduped := rowInt(t, row, "deduped"); deduped != 2 {
 		t.Fatalf("deduped = %d, want 2", deduped)
+	}
+}
+
+// A window states the class it mostly carried, and the three classes are the only
+// ones there are: no fourth bucket can absorb a keep-alive.
+func TestDominantClassNamesOneOfThree(t *testing.T) {
+	cases := []struct {
+		window deltaWindow
+		class  string
+		chars  int64
+	}{
+		{deltaWindow{reasoning: 9}, "reasoning", 9},
+		{deltaWindow{toolArgs: 9}, "tool_args", 9},
+		{deltaWindow{content: 9}, "content", 9},
+		{deltaWindow{reasoning: 2, content: 7, toolArgs: 1}, "content", 7},
+		{deltaWindow{}, "reasoning", 0},
+	}
+	for _, tc := range cases {
+		class, chars := dominantClass(deltaWindow{reasoning: tc.window.reasoning,
+			content: tc.window.content, toolArgs: tc.window.toolArgs})
+		if class != tc.class || chars != tc.chars {
+			t.Fatalf("window %+v = %s/%d, want %s/%d", tc.window, class, chars, tc.class, tc.chars)
+		}
 	}
 }
