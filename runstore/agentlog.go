@@ -321,6 +321,13 @@ func checkAppendDestination(root, leaf, collection string) error {
 	if !filepath.IsAbs(leaf) || filepath.Clean(leaf) != leaf {
 		return fmt.Errorf("%w: leaf %q must be clean and absolute", ErrAgentLogRow, leaf)
 	}
+	// The append's contract is the startup check's contract: a leaf that is not
+	// this project's `<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>` directory
+	// is refused here too, so a caller that skipped the startup check cannot append
+	// into something the ready row would never have declared.
+	if _, err := CheckLeaf(leaf); err != nil {
+		return err
+	}
 	if leaf == root || !strings.HasPrefix(leaf, root+string(filepath.Separator)) {
 		return fmt.Errorf("%w: leaf %q is not beneath the mount %q", ErrAgentLogRow, leaf, root)
 	}
