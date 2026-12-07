@@ -10,7 +10,7 @@ https://ayode.institute
 
 Blesbok is a local, authenticated model-routing gateway written in Go. It routes
 OpenAI-compatible chat-completion requests through configured Vercel AI Gateway
-and OpenRouter profiles, with ordered or randomized selection, provider cooldowns,
+and OpenRouter profiles, with ordered, randomized or price-aware selection, provider cooldowns,
 and fallback before a response has committed to the client.
 
 ![A blesbok on Highveld grassland in the Free State, South Africa](https://upload.wikimedia.org/wikipedia/commons/thumb/3/3b/Blesbok_%28Damaliscus_pygargus_phillipsi%29_male_..._%2854272001343%29.jpg/960px-Blesbok_%28Damaliscus_pygargus_phillipsi%29_male_..._%2854272001343%29.jpg)
@@ -86,9 +86,17 @@ in tests are regression data, not availability promises.
 
 Each provider declares `api`, `base_url`, `api_key_env`, and named `models`.
 Each referenced model needs an exact `id`, positive `context_window_tokens`, and
-optional request `parameters`. Each role declares `selection` (`preferred` or
-`random`) and a nonempty ordered list of provider/model `choices`. Role names are
-application-defined.
+optional request `parameters`. Each role declares `selection` (`preferred`,
+`random` or `price`) and a nonempty ordered list of provider/model `choices`. Role
+names are application-defined.
+
+`preferred` takes the first eligible choice in configured order and `random`
+shuffles the eligible choices once per call; neither reads the network. `price`
+asks each eligible provider's own model catalog (`<base_url>/models`) for the
+model's CURRENT price and takes the cheapest — input first, then output, then
+configured order — so it is the one mode that makes a catalog read at selection
+time. A price it cannot read is an error rather than a fallback: selecting an
+unpriced provider would buy at an unknown price. There is no cache yet.
 
 Supply credentials through the environment variables named by the configuration:
 
