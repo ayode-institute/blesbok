@@ -183,6 +183,15 @@ func replay(ctx context.Context, dir string, destination ReplayDestination, sink
 	seenEvents := 0
 	collector := &groupCollector{run: run, expected: expected}
 	e = visitJournal(ctx, dir, journalPath, segments, router, run, checkSources, func(event Event) error {
+		// A marked row keeps its place in the contiguous sequence, its run identity,
+		// its version and its payload walk (all done by readReplaySegment), and
+		// contributes NOTHING to the run tree: it is not a records.Record, so it has
+		// no capture row to validate and no collection to project into. Skipping it
+		// here is what keeps replay from failing on (or publishing) the agent log.
+		if event.Unprojected {
+			seenEvents++
+			return nil
+		}
 		row, projectionErr := projectionRow(event)
 		if projectionErr != nil {
 			return projectionErr
@@ -318,6 +327,9 @@ func replay(ctx context.Context, dir string, destination ReplayDestination, sink
 	}
 	emitter := &groupCollector{run: run, publish: publish}
 	if e = visitJournal(ctx, dir, journalPath, segments, router, run, checkSources, func(event Event) error {
+		if event.Unprojected {
+			return nil
+		}
 		row, projectionErr := projectionRow(event)
 		if projectionErr != nil {
 			return projectionErr
@@ -575,7 +587,26 @@ func readReplaySegment(dir, path, router, run string, sequence *uint64, hostID *
 				record.EventID != fmt.Sprintf("%s-%d", record.StreamID, record.Sequence) {
 				return errors.New("lifecycle journal sequence mismatch")
 			}
+		} else if event.Unprojected {
+			if !agentLogCollection(event.Collection) {
+				// The marker is only meaningful for the agent log's own four
+				// collections. A marked row anywhere else would be a row the run tree
+				// silently lost, so it is refused rather than skipped.
+				return errors.New("unprojected row outside the agent log")
+			}
+			// A marked row is deliberately not a records.Record: it carries the leaf
+			// payload (counters, ids, state), so there is no capture-row identity to
+			// derive from it. Its sequence contiguity, run identity, version and
+			// payload walk are all validated above and below, exactly as for any other
+			// row, so the exclusion is of the DERIVED identity only.
 		} else {
+			if agentLogCollection(event.Collection) {
+				// The exclusion is structural, not incidental: the four agent-log
+				// collections are journaled marked and nothing else may be, so a marked
+				// row that lost its marker is REFUSED here instead of being quietly
+				// projected into the run tree. F11's mutation test drives exactly this.
+				return errors.New("agent-log collection row is not marked unprojected")
+			}
 			// A capture row's identity is derived from the line it points at, so a
 			// journal whose sequence moved underneath it cannot produce one.
 			row, buildErr := captureRow(event)

@@ -7,10 +7,18 @@
 package runstore
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // The agent log's two declared locations are checked ONCE at startup, together, against
@@ -138,4 +146,512 @@ func CheckDeclaredLocations(root, leaf, runID string) (string, error) {
 		}
 	}
 	return project, nil
+}
+
+// ErrAgentLogRow classifies a row the agent log refuses to journal or append, so a
+// caller can count the failure (logFailures) without parsing the message.
+var ErrAgentLogRow = fmt.Errorf("agent-log: row refused")
+
+// AgentLogCollections are the four collections the agent log owns. They are the
+// only collections RecordRaw accepts, and the only ones AppendCollection writes.
+// A row in any other collection is a run-tree row and takes the projected path.
+var AgentLogCollections = []string{"provider", "liveness", "session", "summary"}
+
+// agentLogCollection reports whether name is one of the agent log's four.
+func agentLogCollection(name string) bool {
+	for _, collection := range AgentLogCollections {
+		if collection == name {
+			return true
+		}
+	}
+	return false
+}
+
+// reservedRowKeys are the member names a leaf row may not carry: `payload` and
+// `large_record` are interpreted by the journal's payload walker at any depth, and
+// `srcSeq`/`srcDigest` are the leaf row's provenance, which a caller could forge.
+var reservedRowKeys = map[string]bool{"payload": true, "large_record": true}
+
+// provenanceRowKeys are reserved at the top level only: the leaf row carries them
+// beside the payload, never inside it.
+var provenanceRowKeys = map[string]bool{"srcSeq": true, "srcDigest": true}
+
+// canonicalLeafPayload renders one agent-log row's payload in the ONE byte form the
+// leaf is written in: the store's own sanitizer, then the store's own canonical
+// re-encoding (compact, key-sorted, number-preserving, HTML-escaped). The returned
+// bytes are what the journal records, so sha256 of the journal's `data` member and
+// the leaf row's srcDigest can be compared without either side re-encoding.
+func canonicalLeafPayload(sanitize Sanitizer, payload []byte) ([]byte, error) {
+	if sanitize == nil {
+		return nil, fmt.Errorf("%w: no sanitizer", ErrAgentLogRow)
+	}
+	clean, err := sanitize(payload)
+	if err != nil {
+		return nil, err
+	}
+	if !json.Valid(clean) {
+		return nil, fmt.Errorf("%w: payload is not JSON", ErrAgentLogRow)
+	}
+	canonical, err := canonicalTableRow(clean)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrAgentLogRow, err)
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(canonical, &object); err != nil || object == nil {
+		return nil, fmt.Errorf("%w: a row must be a JSON object", ErrAgentLogRow)
+	}
+	for key := range object {
+		if provenanceRowKeys[key] {
+			return nil, fmt.Errorf("%w: member %q is provenance the leaf row owns", ErrAgentLogRow, key)
+		}
+	}
+	if err := refuseReservedKeys(canonical); err != nil {
+		return nil, err
+	}
+	return canonical, nil
+}
+
+// refuseReservedKeys walks the whole document: the journal's payload walker reads
+// `payload` and `large_record` recursively, so a nested one is as dangerous as a
+// top-level one.
+func refuseReservedKeys(canonical []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(canonical))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return fmt.Errorf("%w: %v", ErrAgentLogRow, err)
+	}
+	var visit func(any) error
+	visit = func(value any) error {
+		switch typed := value.(type) {
+		case []any:
+			for _, child := range typed {
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		case map[string]any:
+			for key, child := range typed {
+				if reservedRowKeys[key] {
+					return fmt.Errorf("%w: member %q is reserved at any depth", ErrAgentLogRow, key)
+				}
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return visit(value)
+}
+
+// BuildLeafRow turns the journaled canonical payload into the row the mount
+// receives: the payload's own members plus the provenance that ties it to the
+// journal entry. It re-encodes with canonicalTableRow, so the row is already the
+// byte form the mount canonicalises to and the append's read-back can compare it.
+func BuildLeafRow(canonical []byte, seq uint64) ([]byte, error) {
+	if !json.Valid(canonical) {
+		return nil, fmt.Errorf("%w: payload is not JSON", ErrAgentLogRow)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(canonical, &fields); err != nil || fields == nil {
+		return nil, fmt.Errorf("%w: a row must be a JSON object", ErrAgentLogRow)
+	}
+	fields["srcSeq"] = json.RawMessage(strconv.FormatUint(seq, 10))
+	fields["srcDigest"] = json.RawMessage(strconv.Quote(digest(canonical)))
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return canonicalTableRow(encoded)
+}
+
+// AppendCollection appends ONE row to <leaf>/@<collection> through Sassaby's
+// `[_count]` selector. Append is the store's job, not the client's: there is no
+// read-modify-write, no rotation and no sharding, because a fallback would
+// reintroduce exactly the client-side chunking the one-file-per-collection
+// invariant forbids.
+//
+// The row must already be canonical (BuildLeafRow produces it): the mount stores
+// what it canonicalises, so a row handed over non-canonical would be unverifiable
+// against the bytes that landed. `leaf` is the absolute leaf directory the
+// launcher supplied, and it must be a strict descendant of `root`: the two are
+// checked together so an append can never land in the run tree.
+func AppendCollection(root, leaf, collection string, row []byte) error {
+	if err := checkAppendDestination(root, leaf, collection); err != nil {
+		return err
+	}
+	if err := checkCanonicalRow(row); err != nil {
+		return err
+	}
+	path := filepath.Join(leaf, "@"+collection+"[_count]")
+	if err := os.MkdirAll(leaf, 0700); err != nil {
+		return fmt.Errorf("%w: %v", ErrAgentLogRow, err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return fmt.Errorf("%w: open %s: %v", ErrAgentLogRow, path, err)
+	}
+	line := append(append([]byte(nil), row...), '\n')
+	written, writeErr := f.Write(line)
+	if writeErr == nil && written != len(line) {
+		writeErr = io.ErrShortWrite
+	}
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	err = errors.Join(writeErr, f.Close())
+	if err != nil {
+		return fmt.Errorf("%w: append %s: %v", ErrAgentLogRow, path, err)
+	}
+	if err = syncDir(leaf); err != nil {
+		return fmt.Errorf("%w: sync %s: %v", ErrAgentLogRow, leaf, err)
+	}
+	return nil
+}
+
+// checkAppendDestination validates the pair an append addresses.
+func checkAppendDestination(root, leaf, collection string) error {
+	if !agentLogCollection(collection) {
+		return fmt.Errorf("%w: collection %q is not an agent-log collection", ErrAgentLogRow, collection)
+	}
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return fmt.Errorf("%w: mount root %q must be clean and absolute", ErrAgentLogRow, root)
+	}
+	if !filepath.IsAbs(leaf) || filepath.Clean(leaf) != leaf {
+		return fmt.Errorf("%w: leaf %q must be clean and absolute", ErrAgentLogRow, leaf)
+	}
+	if leaf == root || !strings.HasPrefix(leaf, root+string(filepath.Separator)) {
+		return fmt.Errorf("%w: leaf %q is not beneath the mount %q", ErrAgentLogRow, leaf, root)
+	}
+	for _, component := range strings.Split(strings.TrimPrefix(leaf, root), string(filepath.Separator)) {
+		if strings.HasPrefix(component, "@") {
+			return fmt.Errorf("%w: leaf %q carries the collection component %q", ErrAgentLogRow, leaf, component)
+		}
+	}
+	return nil
+}
+
+// checkCanonicalRow refuses a row that is not exactly one canonical JSON object.
+func checkCanonicalRow(row []byte) error {
+	if len(row) == 0 {
+		return fmt.Errorf("%w: empty row", ErrAgentLogRow)
+	}
+	if !json.Valid(row) {
+		return fmt.Errorf("%w: row is not JSON", ErrAgentLogRow)
+	}
+	if bytes.ContainsAny(row, "\n\r") {
+		return fmt.Errorf("%w: row must be one line", ErrAgentLogRow)
+	}
+	canonical, err := canonicalTableRow(row)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrAgentLogRow, err)
+	}
+	if !bytes.Equal(canonical, row) {
+		return fmt.Errorf("%w: row is not canonical", ErrAgentLogRow)
+	}
+	return nil
+}
+
+// RecordRaw journals one marked, unprojected agent-log row and returns its journal
+// sequence and the canonical bytes that were journaled. It shares the append path
+// with Record and shares NONE of its projection: no capture row, no derived
+// identity, no run-tree collection, no owned table.
+func (s *Store) RecordRaw(collection string, payload []byte) (uint64, []byte, error) {
+	if !agentLogCollection(collection) {
+		return 0, nil, fmt.Errorf("%w: collection %q is not an agent-log collection", ErrAgentLogRow, collection)
+	}
+	// Canonicalise outside the store lock: sanitising and re-encoding is the
+	// expensive part and it touches no store state.
+	canonical, err := canonicalLeafPayload(s.sanitize, payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, err := s.prepareJournalLocked(collection, canonical, true)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err = s.commitJournalLocked(entry); err != nil {
+		s.failed = fmt.Errorf("durable journal failed: %w", err)
+		return 0, nil, s.failed
+	}
+	// The row was journaled verbatim as canonical, so the digest a reader computes
+	// over the journal's `data` member is the digest the leaf row cites.
+	return entry.event.Sequence, canonical, nil
+}
+
+// The row schema. Every row carries a version and an instant; the rest is the
+// closed member set the plan fixes per kind. Defining the rows as structs is what
+// makes the closed set enforceable: a member that is not declared cannot be
+// written, so no undeclared path-shaped member can hide in a marked line.
+//
+// Provenance (srcSeq, srcDigest) is NOT part of these structs: it belongs to the
+// leaf row, which BuildLeafRow adds, and to the journal only by reference.
+
+// ClassChars is the per-class character count a row carries.
+type ClassChars struct {
+	Reasoning int64 `json:"reasoning"`
+	Content   int64 `json:"content"`
+	ToolArgs  int64 `json:"toolArgs"`
+}
+
+// RowHeader is the two members every row carries.
+type RowHeader struct {
+	V  int    `json:"v"`
+	At string `json:"at"`
+}
+
+// NewRowHeader stamps one row at now, in the RFC 3339 UTC form every row uses.
+func NewRowHeader(now time.Time) RowHeader {
+	return RowHeader{V: 1, At: now.UTC().Format(time.RFC3339)}
+}
+
+// TerminalSummary is the authoritative end of a turn: the provider's own terminal
+// frame when it sent one, or the gateway's synthetic end and the source that
+// produced it.
+type TerminalSummary struct {
+	Kind     string `json:"kind"`
+	Source   string `json:"source"`
+	FrameID  string `json:"frameId,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+}
+
+// ProviderAttemptRow opens one attempt. Unreported counts are OMITTED rather than
+// zero-filled: a provider that reported nothing is not a provider that reported 0.
+type ProviderAttemptRow struct {
+	RowHeader
+	Kind                string `json:"kind"`
+	ReqID               string `json:"reqId"`
+	Route               string `json:"route"`
+	Model               string `json:"model"`
+	Profile             string `json:"profile"`
+	Effort              string `json:"effort"`
+	PromptTokens        *int64 `json:"promptTokens,omitempty"`
+	MaxCompletionTokens *int64 `json:"maxCompletionTokens,omitempty"`
+}
+
+// ProviderDeltaRow is one delta window. Cumulative is the registry's own
+// scope-lifetime count, so the row and /v1/progress cannot disagree.
+type ProviderDeltaRow struct {
+	RowHeader
+	Kind       string     `json:"kind"`
+	ReqID      string     `json:"reqId"`
+	Class      string     `json:"class"`
+	Frames     int        `json:"frames"`
+	Chars      int64      `json:"chars"`
+	Deduped    int        `json:"deduped"`
+	Cumulative ClassChars `json:"cumulative"`
+}
+
+// ProviderFinishRow closes one attempt with the per-class total and the terminal.
+type ProviderFinishRow struct {
+	RowHeader
+	Kind     string          `json:"kind"`
+	ReqID    string          `json:"reqId"`
+	Chars    ClassChars      `json:"chars"`
+	Terminal TerminalSummary `json:"terminal"`
+}
+
+// SinceStart is the liveness row's read of the instance's progress scope.
+type SinceStart struct {
+	ReasoningChars int64  `json:"reasoningChars"`
+	ContentChars   int64  `json:"contentChars"`
+	ToolArgChars   int64  `json:"toolArgChars"`
+	ProgressSeq    uint64 `json:"progressSeq"`
+	Frames         int64  `json:"frames"`
+}
+
+// LivenessRow is one tick of the agent's state. EndedToolCalls is nullable: the
+// tool-lifecycle feed is owned outside this repository, and the VERDICT does not
+// depend on it, so its absence is stated rather than zero-filled.
+type LivenessRow struct {
+	RowHeader
+	State          string     `json:"state"`
+	Verdict        string     `json:"verdict"`
+	SinceStart     SinceStart `json:"sinceStart"`
+	CompletedTurns int        `json:"completedTurns"`
+	EndedToolCalls *int       `json:"endedToolCalls,omitempty"`
+	IdleMs         int64      `json:"idleMs"`
+	LogFailures    int64      `json:"logFailures"`
+	LiveLink       bool       `json:"liveLink"`
+}
+
+// SessionReadyRow declares what this instance is and where it writes. Leaf and
+// SassabyRoot are the only path-shaped members any marked row may carry, and both
+// are validated at startup before this row can be built.
+type SessionReadyRow struct {
+	RowHeader
+	Kind              string   `json:"kind"`
+	Issue             int64    `json:"issue"`
+	Leaf              string   `json:"leaf"`
+	Covers            []string `json:"covers"`
+	Model             string   `json:"model,omitempty"`
+	Step              string   `json:"step"`
+	Instance          string   `json:"instance"`
+	InstructionDigest string   `json:"instructionDigest"`
+	EnvNames          []string `json:"envNames"`
+	SassabyRoot       string   `json:"sassabyRoot"`
+}
+
+// SessionStopRow closes the session: how it ended, and how many writes were lost
+// while it ran.
+type SessionStopRow struct {
+	RowHeader
+	Kind        string `json:"kind"`
+	Reason      string `json:"reason"`
+	ExitCode    int    `json:"exitCode"`
+	WallMs      int64  `json:"wallMs"`
+	TreeKilled  bool   `json:"treeKilled"`
+	LogFailures int64  `json:"logFailures"`
+}
+
+// TurnTokens are the provider's own token counts for one turn, when it reported
+// them.
+type TurnTokens struct {
+	Prompt     int64 `json:"prompt"`
+	Completion int64 `json:"completion"`
+	Reasoning  int64 `json:"reasoning,omitempty"`
+}
+
+// SummaryRow is one turn boundary: what it produced, and how long it was silent.
+type SummaryRow struct {
+	RowHeader
+	Turn         int         `json:"turn"`
+	ReqID        string      `json:"reqId"`
+	Chars        ClassChars  `json:"chars"`
+	Tokens       *TurnTokens `json:"tokens,omitempty"`
+	LongestGapMs int64       `json:"longestGapMs"`
+	Verdict      string      `json:"verdict"`
+}
+
+// RowCoverNames are the ready row's declared coverage: the four bare collection
+// names RecordRaw accepts, without the `@` the mount addresses them by.
+func RowCoverNames() []string { return append([]string(nil), AgentLogCollections...) }
+
+// The declared state and verdict sets. They are closed on purpose: a verdict
+// outside this set is a typo no watchdog would ever read.
+var (
+	livenessStates   = []string{"starting", "thinking", "tool_input", "tool_run", "idle", "stopping"}
+	livenessVerdicts = []string{"working", "stalled", "dead"}
+)
+
+// Validate refuses a row that contradicts the schema it claims to be.
+func (row ProviderAttemptRow) Validate() error {
+	if row.Kind != "attempt" {
+		return fmt.Errorf("%w: attempt row kind %q", ErrAgentLogRow, row.Kind)
+	}
+	if row.ReqID == "" {
+		return fmt.Errorf("%w: attempt row has no request id", ErrAgentLogRow)
+	}
+	return nil
+}
+
+// Validate refuses a row that contradicts the schema it claims to be.
+func (row ProviderDeltaRow) Validate() error {
+	if row.Kind != "delta" {
+		return fmt.Errorf("%w: delta row kind %q", ErrAgentLogRow, row.Kind)
+	}
+	if row.ReqID == "" {
+		return fmt.Errorf("%w: delta row has no request id", ErrAgentLogRow)
+	}
+	switch row.Class {
+	case "reasoning", "content", "tool_args":
+	default:
+		return fmt.Errorf("%w: delta row class %q", ErrAgentLogRow, row.Class)
+	}
+	if row.Frames < 0 || row.Chars < 0 || row.Deduped < 0 {
+		return fmt.Errorf("%w: delta row has a negative count", ErrAgentLogRow)
+	}
+	return nil
+}
+
+// Validate refuses a row that contradicts the schema it claims to be.
+func (row ProviderFinishRow) Validate() error {
+	if row.Kind != "finish" {
+		return fmt.Errorf("%w: finish row kind %q", ErrAgentLogRow, row.Kind)
+	}
+	if row.ReqID == "" {
+		return fmt.Errorf("%w: finish row has no request id", ErrAgentLogRow)
+	}
+	if row.Terminal.Kind == "" || row.Terminal.Source == "" {
+		return fmt.Errorf("%w: finish row has no terminal", ErrAgentLogRow)
+	}
+	return nil
+}
+
+// Validate refuses a row that contradicts the schema it claims to be.
+func (row LivenessRow) Validate() error {
+	if !containsString(livenessStates, row.State) {
+		return fmt.Errorf("%w: liveness state %q", ErrAgentLogRow, row.State)
+	}
+	if !containsString(livenessVerdicts, row.Verdict) {
+		return fmt.Errorf("%w: liveness verdict %q", ErrAgentLogRow, row.Verdict)
+	}
+	if row.IdleMs < 0 || row.LogFailures < 0 || row.CompletedTurns < 0 {
+		return fmt.Errorf("%w: liveness row has a negative count", ErrAgentLogRow)
+	}
+	return nil
+}
+
+// Validate refuses a ready row whose declared identity is incomplete, and whose
+// coverage is not exactly the four agent-log collections.
+func (row SessionReadyRow) Validate() error {
+	if row.Kind != "ready" {
+		return fmt.Errorf("%w: ready row kind %q", ErrAgentLogRow, row.Kind)
+	}
+	if row.Issue <= 0 || row.Step == "" || row.Instance == "" || row.InstructionDigest == "" {
+		return fmt.Errorf("%w: ready row is incomplete", ErrAgentLogRow)
+	}
+	if err := checkAppendDestination(row.SassabyRoot, row.Leaf, "session"); err != nil {
+		return err
+	}
+	if len(row.Covers) != len(AgentLogCollections) {
+		return fmt.Errorf("%w: ready row covers %d collections", ErrAgentLogRow, len(row.Covers))
+	}
+	for index, name := range AgentLogCollections {
+		if row.Covers[index] != name {
+			return fmt.Errorf("%w: ready row covers %q where %q belongs", ErrAgentLogRow, row.Covers[index], name)
+		}
+	}
+	return nil
+}
+
+// Validate refuses a stop row that carries no reason.
+func (row SessionStopRow) Validate() error {
+	if row.Kind != "stop" {
+		return fmt.Errorf("%w: stop row kind %q", ErrAgentLogRow, row.Kind)
+	}
+	if row.Reason == "" {
+		return fmt.Errorf("%w: stop row has no reason", ErrAgentLogRow)
+	}
+	if row.WallMs < 0 || row.LogFailures < 0 {
+		return fmt.Errorf("%w: stop row has a negative count", ErrAgentLogRow)
+	}
+	return nil
+}
+
+// Validate refuses a summary row that carries no turn.
+func (row SummaryRow) Validate() error {
+	if row.Turn <= 0 || row.ReqID == "" {
+		return fmt.Errorf("%w: summary row is incomplete", ErrAgentLogRow)
+	}
+	if !containsString(livenessVerdicts, row.Verdict) {
+		return fmt.Errorf("%w: summary verdict %q", ErrAgentLogRow, row.Verdict)
+	}
+	if row.LongestGapMs < 0 || row.Chars.Reasoning < 0 || row.Chars.Content < 0 || row.Chars.ToolArgs < 0 {
+		return fmt.Errorf("%w: summary row has a negative count", ErrAgentLogRow)
+	}
+	return nil
+}
+
+func containsString(haystack []string, needle string) bool {
+	for _, candidate := range haystack {
+		if candidate == needle {
+			return true
+		}
+	}
+	return false
 }
