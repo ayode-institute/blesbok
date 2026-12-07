@@ -71,6 +71,7 @@ var (
 type agentLogOptions struct {
 	leaf         string
 	issue        int64
+	issueRef     string
 	instance     string
 	step         string
 	agent        string
@@ -118,6 +119,11 @@ func (o agentLogOptions) validate() error {
 	}
 	if o.issue <= 0 {
 		missing = append(missing, "-agent-issue (or -attribution-issue, or a leaf that carries it)")
+	}
+	if o.issueRef == "" {
+		missing = append(missing, "-agent-issue-ref (owner/repository#number)")
+	} else if _, _, err := runstore.ParseIssueRef(o.issueRef); err != nil {
+		return err
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("agent-log mode is on (-agent-leaf) but %s %s required",
@@ -293,10 +299,25 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 	if project == "" {
 		return nil, fmt.Errorf("%w: leaf %q names no project", runstore.ErrAgentLogRow, options.leaf)
 	}
+	// The canonical issue comes from the launcher, the project and number from
+	// the leaf. They must name one issue: a row that cites another repository's
+	// owner while landing in this leaf is the two-addresses failure in a string.
+	if err = runstore.CheckIssueRef(options.issueRef, project, options.issue); err != nil {
+		return nil, err
+	}
 	if err = log.claim(); err != nil {
 		return nil, err
 	}
 	return log, nil
+}
+
+// header is the identity every row this writer emits carries. `run` and `host`
+// name the WRITER; the instance and step already name what the row is about.
+func (l *agentLog) header(now time.Time) runstore.RowHeader {
+	return runstore.NewRowHeader(now, runstore.RowIdentity{
+		Issue: l.options.issueRef, Run: l.store.Run, Host: l.store.Host(),
+		Step: l.options.step, Instance: l.options.instance, Agent: l.options.agent,
+	})
 }
 
 // fileDigest is the instruction bundle's identity as loaded: the bytes, not a
@@ -318,14 +339,10 @@ func fileDigest(path string) (string, error) {
 // and which collections it covers.
 func (l *agentLog) ready() error {
 	row := runstore.SessionReadyRow{
-		RowHeader:         runstore.NewRowHeader(l.now()),
+		RowHeader:         l.header(l.now()),
 		Kind:              "ready",
-		Issue:             l.options.issue,
 		Leaf:              l.leaf,
 		Covers:            runstore.RowCoverNames(),
-		Step:              l.options.step,
-		Agent:             l.options.agent,
-		Instance:          l.options.instance,
 		LiveKey:           filepath.Base(l.link),
 		InstructionDigest: l.instruction,
 		EnvNames:          append([]string(nil), l.options.envNames...),
@@ -472,7 +489,7 @@ func (l *agentLog) flush() {
 	for _, row := range rows {
 		class, chars := dominantClass(row.window)
 		delta := runstore.ProviderDeltaRow{
-			RowHeader:  runstore.NewRowHeader(now),
+			RowHeader:  l.header(now),
 			Kind:       "delta",
 			ReqID:      row.request,
 			Class:      class,
@@ -511,7 +528,7 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	}
 	now := l.now()
 	attempt := runstore.ProviderAttemptRow{
-		RowHeader: runstore.NewRowHeader(now),
+		RowHeader: l.header(now),
 		Kind:      "attempt",
 		ReqID:     record.RequestID,
 		Route:     record.Route,
@@ -546,7 +563,7 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 		}
 	}
 	finish := runstore.ProviderFinishRow{
-		RowHeader: runstore.NewRowHeader(now),
+		RowHeader: l.header(now),
 		Kind:      "finish",
 		ReqID:     record.RequestID,
 		Chars:     chars,
@@ -562,7 +579,7 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	turn := l.turns
 	l.mu.Unlock()
 	summary := runstore.SummaryRow{
-		RowHeader:    runstore.NewRowHeader(now),
+		RowHeader:    l.header(now),
 		Turn:         turn,
 		ReqID:        record.RequestID,
 		Chars:        finish.Chars,
@@ -775,22 +792,20 @@ func (l *agentLog) Sample() error {
 	snapshot := runstore.SinceStart{
 		ReasoningChars: l.chars.Reasoning, ContentChars: l.chars.Content,
 		ToolArgChars: l.chars.ToolArgs, Frames: l.frames,
-		ProgressSeq: sequence,
+		EndedToolCalls: l.endedToolCalls, Turns: l.turns,
 	}
-	turns, live := l.turns, l.liveLink
+	live := l.liveLink
 	pid := l.pid
+	lastGrowth := l.lastGrowth
 	l.mu.Unlock()
 	row := runstore.LivenessRow{
-		RowHeader:      runstore.NewRowHeader(now),
-		Agent:          l.options.agent,
-		Step:           l.options.step,
-		Instance:       l.options.instance,
+		RowHeader:      l.header(now),
 		PID:            pid,
 		State:          state,
 		Verdict:        verdict,
+		ProgressSeq:    sequence,
+		LastProgressAt: lastGrowth.UTC().Format(time.RFC3339Nano),
 		SinceStart:     snapshot,
-		CompletedTurns: turns,
-		EndedToolCalls: l.endedToolCalls,
 		IdleMs:         idle.Milliseconds(),
 		LogFailures:    l.failures.Load(),
 		LiveLink:       live,
@@ -1022,9 +1037,8 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 		_ = l.Sample()
 		l.flush()
 		row := runstore.SessionStopRow{
-			RowHeader:   runstore.NewRowHeader(l.now()),
+			RowHeader:   l.header(l.now()),
 			Kind:        "stop",
-			Instance:    l.options.instance,
 			LiveKey:     filepath.Base(l.link),
 			Reason:      reason,
 			ExitCode:    exitCode,

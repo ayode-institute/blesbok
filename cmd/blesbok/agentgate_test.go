@@ -286,3 +286,23 @@ func TestDeferredAgentLaunchNeedsTokenAndParent(t *testing.T) {
 		t.Fatalf("a complete deferred launch was refused: %v", err)
 	}
 }
+
+// The canonical issue is part of the launch identity: a row that cannot name
+// owner/repository#number cannot be joined to its issue.
+func TestAgentLogLaunchRequiresACanonicalIssueRef(t *testing.T) {
+	options, _ := agentLogFixture(t)
+	options.issueRef = ""
+	if err := options.validate(); err == nil {
+		t.Fatal("an agent-log launch without a canonical issue was accepted")
+	}
+	for _, ref := range []string{"project#1", "owner/project", "owner/project#0", "owner/project#1x", " owner/project#1"} {
+		options.issueRef = ref
+		if err := options.validate(); err == nil {
+			t.Fatalf("issue ref %q was accepted", ref)
+		}
+	}
+	options.issueRef = "ayode-institute/blesbok#1"
+	if err := options.validate(); err != nil {
+		t.Fatalf("a canonical issue ref was refused: %v", err)
+	}
+}

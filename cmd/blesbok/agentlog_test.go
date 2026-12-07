@@ -37,7 +37,8 @@ func agentLogFixture(t *testing.T) (agentLogOptions, *runstore.Store) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return agentLogOptions{
-		leaf: leaf, root: root, issue: 7, instance: "instance-fixture", step: "planned-13",
+		leaf: leaf, root: root, issue: 1, issueRef: "ayode-institute/blesbok#1",
+		instance: "instance-fixture", step: "planned-13",
 		agent: "agent-reviewer",
 		pid:   4242, idleTimeout: 20 * time.Minute, instructions: instructions,
 		envNames: []string{"MODELROUTER_AUTH_TOKEN"},
@@ -131,11 +132,22 @@ func TestAgentLogReadyRowDeclaresBothLocations(t *testing.T) {
 	if root := rowString(t, row, "sassabyRoot"); root != log.root {
 		t.Fatalf("sassabyRoot = %q, want %q", root, log.root)
 	}
-	if issue := rowInt(t, row, "issue"); issue != 7 {
-		t.Fatalf("issue = %d", issue)
+	if issue := rowString(t, row, "issue"); issue != "ayode-institute/blesbok#1" {
+		t.Fatalf("issue = %q", issue)
 	}
 	if step := rowString(t, row, "step"); step != "planned-13" {
 		t.Fatalf("step = %q", step)
+	}
+	if instance := rowString(t, row, "instance"); instance != "instance-fixture" {
+		t.Fatalf("instance = %q", instance)
+	}
+	if agent := rowString(t, row, "agent"); agent != "agent-reviewer" {
+		t.Fatalf("agent = %q", agent)
+	}
+	for _, name := range []string{"run", "host", "ts"} {
+		if rowString(t, row, name) == "" {
+			t.Fatalf("%s is empty", name)
+		}
 	}
 	var covers []string
 	if err := json.Unmarshal(row["covers"], &covers); err != nil {
@@ -251,7 +263,11 @@ func TestAgentLogLivenessStatesAndVerdicts(t *testing.T) {
 	}
 	// endedToolCalls is absent: there is no tool-lifecycle feed, and the row says
 	// so rather than inventing a zero.
-	if _, present := last["endedToolCalls"]; present {
+	var sinceStart map[string]json.RawMessage
+	if err := json.Unmarshal(last["sinceStart"], &sinceStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := sinceStart["endedToolCalls"]; present {
 		t.Fatal("endedToolCalls was zero-filled without a feed")
 	}
 }
@@ -559,6 +575,68 @@ func TestDominantClassNamesOneOfThree(t *testing.T) {
 			content: tc.window.content, toolArgs: tc.window.toolArgs})
 		if class != tc.class || chars != tc.chars {
 			t.Fatalf("window %+v = %s/%d, want %s/%d", tc.window, class, chars, tc.class, tc.chars)
+		}
+	}
+}
+
+// Every row of every collection carries the same identity: the canonical issue,
+// the writer's run and host, the step, instance and agent. The leaf holds rows
+// from several instances, so a row that omitted any of these could not be
+// attributed without guessing from another collection.
+func TestEveryAgentLogRowCarriesTheFullIdentity(t *testing.T) {
+	log, _ := openFixture(t)
+	if err := log.ready(); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-identity", Terminal: "stop",
+		Route: "route", Model: "model", Profile: "profile", Effort: "high"})
+	log.flush()
+	for _, collection := range []string{"session", "liveness", "summary", "provider"} {
+		rows := leafRows(t, log.leaf, collection)
+		if len(rows) == 0 {
+			t.Fatalf("%s holds no row", collection)
+		}
+		for _, row := range rows {
+			if got := rowString(t, row, "issue"); got != "ayode-institute/blesbok#1" {
+				t.Fatalf("%s issue = %q", collection, got)
+			}
+			if got := rowString(t, row, "run"); got == "" {
+				t.Fatalf("%s row has no run", collection)
+			}
+			if got := rowString(t, row, "host"); got == "" {
+				t.Fatalf("%s row has no host", collection)
+			}
+			if got := rowString(t, row, "step"); got != "planned-13" {
+				t.Fatalf("%s step = %q", collection, got)
+			}
+			if got := rowString(t, row, "instance"); got != "instance-fixture" {
+				t.Fatalf("%s instance = %q", collection, got)
+			}
+			if got := rowString(t, row, "agent"); got != "agent-reviewer" {
+				t.Fatalf("%s agent = %q", collection, got)
+			}
+			if got := rowString(t, row, "ts"); got == "" {
+				t.Fatalf("%s row has no ts", collection)
+			}
+		}
+	}
+}
+
+// The issue ref is checked against the leaf's own address before the claim is
+// taken or a row is written: two addresses for one instance is the exact
+// disagreement the header exists to prevent.
+func TestAgentLogRefusesAnIssueRefThatDisagreesWithTheLeaf(t *testing.T) {
+	for name, ref := range map[string]string{
+		"another issue":      "ayode-institute/blesbok#2",
+		"another repository": "ayode-institute/klipspringer#1",
+	} {
+		options, store := agentLogFixture(t)
+		options.issueRef = ref
+		if _, err := openAgentLog(store, options); err == nil {
+			t.Fatalf("%s was accepted: %q", name, ref)
 		}
 	}
 }

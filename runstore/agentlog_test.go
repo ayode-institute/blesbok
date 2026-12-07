@@ -549,7 +549,9 @@ func TestRecordSinkForwardsMarkedRowsVerbatim(t *testing.T) {
 	if err := store.Record("events", map[string]any{"kind": "initialized"}); err != nil {
 		t.Fatal(err)
 	}
-	row := ProviderFinishRow{RowHeader: NewRowHeader(time.Now()), Kind: "finish", ReqID: "req-1",
+	row := ProviderFinishRow{RowHeader: NewRowHeader(time.Now(), RowIdentity{
+		Issue: "ayode-institute/blesbok#2", Run: "atlas/run-1", Host: "fixture-host",
+		Step: "planned-1", Instance: "instance-1", Agent: "agent-reviewer"}), Kind: "finish", ReqID: "req-1",
 		Chars:    ClassChars{Reasoning: 3, Content: 5, ToolArgs: 7},
 		Terminal: TerminalSummary{Kind: "stop", Source: "provider"}}
 	if err := row.Validate(); err != nil {
@@ -605,7 +607,7 @@ func TestRecordSinkForwardsMarkedRowsVerbatim(t *testing.T) {
 	if !agentLogCollection(decoded.Collection) {
 		t.Fatalf("marked line collection %q", decoded.Collection)
 	}
-	want := []string{"at", "chars", "kind", "reqId", "terminal", "v"}
+	want := []string{"agent", "chars", "host", "instance", "issue", "kind", "reqId", "run", "step", "terminal", "ts", "v"}
 	var got []string
 	for key := range decoded.Data {
 		got = append(got, key)
@@ -661,4 +663,70 @@ func noProjectionTarget(t *testing.T, line []byte) bool {
 	}
 	visit(value)
 	return clean
+}
+
+// Every row carries one identity: version, instant, canonical issue, the
+// writer's run and host, and the instance's step, instance and agent. A header
+// that omits any of them is refused where the row is built.
+func TestRowHeaderCarriesTheWholeIdentity(t *testing.T) {
+	identity := RowIdentity{
+		Issue: "ayode-institute/blesbok#2", Run: "host/router/1-2026", Host: "builder",
+		Step: "planned-3", Instance: "034659s212925Z-513796", Agent: "agent-reviewer",
+	}
+	header := NewRowHeader(time.Now(), identity)
+	if err := header.Validate(); err != nil {
+		t.Fatalf("a complete header was refused: %v", err)
+	}
+	encoded, err := json.Marshal(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &members); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"v", "ts", "issue", "run", "host", "step", "instance", "agent"} {
+		if _, present := members[name]; !present {
+			t.Fatalf("the header omits %q: %s", name, encoded)
+		}
+	}
+	for name, clear := range map[string]func(*RowHeader){
+		"issue":     func(h *RowHeader) { h.Issue = "" },
+		"run":       func(h *RowHeader) { h.Run = "" },
+		"host":      func(h *RowHeader) { h.Host = "" },
+		"step":      func(h *RowHeader) { h.Step = "" },
+		"instance":  func(h *RowHeader) { h.Instance = "" },
+		"agent":     func(h *RowHeader) { h.Agent = "" },
+		"ts":        func(h *RowHeader) { h.TS = "yesterday" },
+		"version":   func(h *RowHeader) { h.V = 2 },
+		"issue ref": func(h *RowHeader) { h.Issue = "blesbok#2" },
+	} {
+		broken := header
+		clear(&broken)
+		if err := broken.Validate(); err == nil {
+			t.Fatalf("a header without %s was accepted: %+v", name, broken)
+		}
+	}
+}
+
+// The canonical issue belongs to the launcher and the project and number belong
+// to the leaf. They must name one issue; a ref that disagrees in either half is
+// refused rather than written beside an address it does not describe.
+func TestCheckIssueRefProvesTheLeafAddress(t *testing.T) {
+	if err := CheckIssueRef("ayode-institute/blesbok#2", "blesbok", 2); err != nil {
+		t.Fatalf("a matching ref was refused: %v", err)
+	}
+	for name, ref := range map[string]string{
+		"another number":   "ayode-institute/blesbok#3",
+		"another repo":     "ayode-institute/klipspringer#2",
+		"no owner":         "blesbok#2",
+		"no number":        "ayode-institute/blesbok#",
+		"zero":             "ayode-institute/blesbok#0",
+		"trailing segment": "ayode-institute/blesbok#2#3",
+		"whitespace":       " ayode-institute/blesbok#2",
+	} {
+		if err := CheckIssueRef(ref, "blesbok", 2); err == nil {
+			t.Fatalf("a %s ref was accepted: %q", name, ref)
+		}
+	}
 }

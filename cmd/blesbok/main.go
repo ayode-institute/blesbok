@@ -110,6 +110,7 @@ func run(args []string) error {
 	// log rather than deriving one.
 	agentLeaf := flags.String("agent-leaf", "", "absolute issue leaf inside the Sassaby mount; enables agent-log mode")
 	agentIssue := flags.Int64("agent-issue", 0, "issue this agent instance serves (agent-log mode)")
+	agentIssueRef := flags.String("agent-issue-ref", "", "canonical issue this instance serves: owner/repository#number (agent-log mode)")
 	agentInstance := flags.String("agent-instance", "", "instance id of this agent (agent-log mode)")
 	agentPID := flags.Int("agent-pid", 0, "pid of the agent process this gateway serves (agent-log mode; omit to accept it after startup)")
 	agentStep := flags.String("agent-step", "", "route step this agent is executing (agent-log mode)")
@@ -156,7 +157,8 @@ func run(args []string) error {
 		return errors.New("-instructions <manifest.json> is required when serving")
 	}
 	agentLogs := agentLogOptions{
-		leaf: *agentLeaf, issue: *agentIssue, instance: *agentInstance, step: *agentStep,
+		leaf: *agentLeaf, issue: *agentIssue, issueRef: *agentIssueRef,
+		instance: *agentInstance, step: *agentStep,
 		agent: *agentRole, observer: *agentObserver,
 		pid: *agentPID, parentPID: *parentPID, idleTimeout: *agentIdle,
 		instructions: *instructions,
@@ -182,6 +184,13 @@ func run(args []string) error {
 			return err
 		}
 		agentLogs.issue = issue
+		// The canonical ref is the issue every row carries; its number is the
+		// same issue, checked rather than assumed. The leaf check in openAgentLog
+		// proves the ref against the address itself.
+		if _, refIssue, refErr := runstore.ParseIssueRef(agentLogs.issueRef); refErr == nil && refIssue != issue {
+			return fmt.Errorf("-agent-issue-ref %q carries #%d but this instance serves #%d; one instance serves one issue",
+				agentLogs.issueRef, refIssue, issue)
+		}
 		names := []string{*tokenEnv, *recordSinkTokenEnv, *agentTokenEnv, defaultTokenEnv, alternateTokenEnv}
 		names = append(names, strings.Split(*redactEnv, ",")...)
 		for _, provider := range cfg.Providers {

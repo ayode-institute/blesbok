@@ -192,6 +192,7 @@ type Payload struct {
 // second process out.
 type Store struct {
 	hostID            string
+	host              string
 	Root              string
 	Router            string
 	Run               string
@@ -344,7 +345,7 @@ func New(root, router string, sanitize Sanitizer, project Projector) (*Store, er
 		lock.Close()
 		return nil, err
 	}
-	store := &Store{hostID: hostID, Root: root, Router: router, Run: run, Dir: dir, sanitize: sanitize, project: project, lock: lock}
+	store := &Store{hostID: hostID, host: host, Root: root, Router: router, Run: run, Dir: dir, sanitize: sanitize, project: project, lock: lock}
 	store.rawRoot, e = os.OpenRoot(dir)
 	if e != nil {
 		lock.Close()
@@ -375,6 +376,10 @@ func (s *Store) Close() error {
 
 // Err reports the first failure that stopped the run, if any.
 func (s *Store) Err() error { s.mu.Lock(); defer s.mu.Unlock(); return s.failed }
+
+// Host is the machine name this run was created on. Every row carries it so a
+// leaf collected from several hosts can name the writer.
+func (s *Store) Host() string { return s.host }
 
 // ProjectionError reports a projection failure, which is recorded without stopping raw capture.
 func (s *Store) ProjectionError() error { s.mu.Lock(); defer s.mu.Unlock(); return s.projectionError }

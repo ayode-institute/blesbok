@@ -458,15 +458,103 @@ type ClassChars struct {
 	ToolArgs  int64 `json:"toolArgs"`
 }
 
-// RowHeader is the two members every row carries.
+// RowHeader is the identity every row carries: version and instant, the
+// canonical issue address, the writer's run and host, and the instance the row
+// belongs to. The leaf holds several instances, so a row that cannot name its
+// own instance and step cannot be attributed; `run` and `host` name the WRITER
+// (the Blesbok run for these rows, the Klipspringer run for its projections),
+// which is why they are not the instance id repeated.
 type RowHeader struct {
-	V  int    `json:"v"`
-	At string `json:"at"`
+	V        int    `json:"v"`
+	TS       string `json:"ts"`
+	Issue    string `json:"issue"`
+	Run      string `json:"run"`
+	Host     string `json:"host"`
+	Step     string `json:"step"`
+	Instance string `json:"instance"`
+	Agent    string `json:"agent"`
+}
+
+// RowIdentity is what the writer knows once, at startup, to stamp every row.
+type RowIdentity struct {
+	Issue    string
+	Run      string
+	Host     string
+	Step     string
+	Instance string
+	Agent    string
 }
 
 // NewRowHeader stamps one row at now, in the RFC 3339 UTC form every row uses.
-func NewRowHeader(now time.Time) RowHeader {
-	return RowHeader{V: 1, At: now.UTC().Format(time.RFC3339)}
+func NewRowHeader(now time.Time, identity RowIdentity) RowHeader {
+	return RowHeader{
+		V: 1, TS: now.UTC().Format(time.RFC3339Nano),
+		Issue: identity.Issue, Run: identity.Run, Host: identity.Host,
+		Step: identity.Step, Instance: identity.Instance, Agent: identity.Agent,
+	}
+}
+
+// Validate refuses a row header that cannot identify its writer or its instance.
+// Every row validates its header, so the schema is enforced where the row is
+// built rather than where a reader happens to look.
+func (header RowHeader) Validate() error {
+	if header.V != 1 {
+		return fmt.Errorf("%w: row version %d", ErrAgentLogRow, header.V)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, header.TS); err != nil {
+		return fmt.Errorf("%w: row instant %q is not RFC 3339: %v", ErrAgentLogRow, header.TS, err)
+	}
+	if header.Issue == "" || header.Run == "" || header.Host == "" ||
+		header.Step == "" || header.Instance == "" || header.Agent == "" {
+		return fmt.Errorf("%w: row header is incomplete", ErrAgentLogRow)
+	}
+	if _, _, err := ParseIssueRef(header.Issue); err != nil {
+		return err
+	}
+	return nil
+}
+
+// issueRefPattern is the canonical `owner/repository#number` form every row's
+// `issue` member uses.
+var issueRefPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*$`)
+
+// ParseIssueRef reads the canonical `owner/repository#number` form and returns
+// the repository and the number. The canonical form is what every row carries;
+// the leaf only encodes the repository's short name and the number, so a launch
+// that names both must be checked for agreement rather than trusted twice.
+func ParseIssueRef(ref string) (repository string, number int64, err error) {
+	if !issueRefPattern.MatchString(ref) {
+		return "", 0, fmt.Errorf("%w: issue %q must be owner/repository#number", ErrAgentLogRow, ref)
+	}
+	hash := strings.LastIndexByte(ref, '#')
+	number, err = strconv.ParseInt(ref[hash+1:], 10, 64)
+	if err != nil || number <= 0 {
+		return "", 0, fmt.Errorf("%w: issue %q carries no positive number", ErrAgentLogRow, ref)
+	}
+	return ref[:hash], number, nil
+}
+
+// CheckIssueRef proves that the canonical issue a launch declares is the issue
+// its leaf addresses. The leaf supplies the project and the number; the owner is
+// the one piece it cannot supply, and it comes from the launcher. Two
+// disagreement checks are one refusal: a row must not be able to name an issue
+// that is not the leaf it was appended to.
+func CheckIssueRef(ref, project string, number int64) error {
+	repository, parsed, err := ParseIssueRef(ref)
+	if err != nil {
+		return err
+	}
+	if parsed != number {
+		return fmt.Errorf("%w: issue %q carries #%d but the leaf addresses #%d", ErrAgentLogRow, ref, parsed, number)
+	}
+	name := repository
+	if index := strings.LastIndexByte(repository, '/'); index >= 0 {
+		name = repository[index+1:]
+	}
+	if name != project {
+		return fmt.Errorf("%w: issue %q names repository %q but the leaf's project is %q", ErrAgentLogRow, ref, name, project)
+	}
+	return nil
 }
 
 // TerminalSummary is the authoritative end of a turn: the provider's own terminal
@@ -519,13 +607,17 @@ type ProviderFinishRow struct {
 	Terminal TerminalSummary `json:"terminal"`
 }
 
-// SinceStart is the liveness row's read of the instance's progress scope.
+// SinceStart is the liveness row's read of the instance's progress scope. The
+// tool-call and turn counters live here, not beside the identity: they are part
+// of "progress since the instance started", and a reader that asks the progress
+// rule reads them in one place.
 type SinceStart struct {
-	ReasoningChars int64  `json:"reasoningChars"`
-	ContentChars   int64  `json:"contentChars"`
-	ToolArgChars   int64  `json:"toolArgChars"`
-	ProgressSeq    uint64 `json:"progressSeq"`
-	Frames         int64  `json:"frames"`
+	ReasoningChars int64 `json:"reasoningChars"`
+	ContentChars   int64 `json:"contentChars"`
+	ToolArgChars   int64 `json:"toolArgChars"`
+	EndedToolCalls *int  `json:"endedToolCalls,omitempty"`
+	Turns          int   `json:"turns"`
+	Frames         int64 `json:"frames"`
 }
 
 // LivenessRow is one tick of the agent's state. EndedToolCalls is nullable: the
@@ -533,15 +625,12 @@ type SinceStart struct {
 // depend on it, so its absence is stated rather than zero-filled.
 type LivenessRow struct {
 	RowHeader
-	Agent          string     `json:"agent,omitempty"`
-	Step           string     `json:"step,omitempty"`
-	Instance       string     `json:"instance,omitempty"`
 	PID            int        `json:"pid,omitempty"`
 	State          string     `json:"state"`
 	Verdict        string     `json:"verdict"`
+	ProgressSeq    uint64     `json:"progressSeq"`
+	LastProgressAt string     `json:"lastProgressAt"`
 	SinceStart     SinceStart `json:"sinceStart"`
-	CompletedTurns int        `json:"completedTurns"`
-	EndedToolCalls *int       `json:"endedToolCalls,omitempty"`
 	IdleMs         int64      `json:"idleMs"`
 	LogFailures    int64      `json:"logFailures"`
 	LiveLink       bool       `json:"liveLink"`
@@ -549,16 +638,13 @@ type LivenessRow struct {
 
 // SessionReadyRow declares what this instance is and where it writes. Leaf and
 // SassabyRoot are the only path-shaped members any marked row may carry, and both
-// are validated at startup before this row can be built.
+// are validated at startup before this row can be built. The instance, agent,
+// step and canonical issue are in the header, which every row shares.
 type SessionReadyRow struct {
 	RowHeader
 	Kind              string   `json:"kind"`
-	Issue             int64    `json:"issue"`
 	Leaf              string   `json:"leaf"`
 	Covers            []string `json:"covers"`
-	Step              string   `json:"step"`
-	Agent             string   `json:"agent,omitempty"`
-	Instance          string   `json:"instance"`
 	LiveKey           string   `json:"liveKey,omitempty"`
 	InstructionDigest string   `json:"instructionDigest"`
 	EnvNames          []string `json:"envNames"`
@@ -570,7 +656,6 @@ type SessionReadyRow struct {
 type SessionStopRow struct {
 	RowHeader
 	Kind        string `json:"kind"`
-	Instance    string `json:"instance,omitempty"`
 	LiveKey     string `json:"liveKey,omitempty"`
 	Reason      string `json:"reason"`
 	ExitCode    int    `json:"exitCode"`
@@ -611,6 +696,9 @@ var (
 
 // Validate refuses a row that contradicts the schema it claims to be.
 func (row ProviderAttemptRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
 	if row.Kind != "attempt" {
 		return fmt.Errorf("%w: attempt row kind %q", ErrAgentLogRow, row.Kind)
 	}
@@ -622,6 +710,9 @@ func (row ProviderAttemptRow) Validate() error {
 
 // Validate refuses a row that contradicts the schema it claims to be.
 func (row ProviderDeltaRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
 	if row.Kind != "delta" {
 		return fmt.Errorf("%w: delta row kind %q", ErrAgentLogRow, row.Kind)
 	}
@@ -641,6 +732,9 @@ func (row ProviderDeltaRow) Validate() error {
 
 // Validate refuses a row that contradicts the schema it claims to be.
 func (row ProviderFinishRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
 	if row.Kind != "finish" {
 		return fmt.Errorf("%w: finish row kind %q", ErrAgentLogRow, row.Kind)
 	}
@@ -655,14 +749,26 @@ func (row ProviderFinishRow) Validate() error {
 
 // Validate refuses a row that contradicts the schema it claims to be.
 func (row LivenessRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
 	if !containsString(livenessStates, row.State) {
 		return fmt.Errorf("%w: liveness state %q", ErrAgentLogRow, row.State)
 	}
 	if !containsString(livenessVerdicts, row.Verdict) {
 		return fmt.Errorf("%w: liveness verdict %q", ErrAgentLogRow, row.Verdict)
 	}
-	if row.IdleMs < 0 || row.LogFailures < 0 || row.CompletedTurns < 0 {
+	if row.IdleMs < 0 || row.LogFailures < 0 || row.SinceStart.Turns < 0 || row.SinceStart.Frames < 0 {
 		return fmt.Errorf("%w: liveness row has a negative count", ErrAgentLogRow)
+	}
+	if row.LastProgressAt == "" {
+		return fmt.Errorf("%w: liveness row has no last progress instant", ErrAgentLogRow)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, row.LastProgressAt); err != nil {
+		return fmt.Errorf("%w: liveness last progress %q is not RFC 3339", ErrAgentLogRow, row.LastProgressAt)
+	}
+	if row.SinceStart.EndedToolCalls != nil && *row.SinceStart.EndedToolCalls < 0 {
+		return fmt.Errorf("%w: liveness row has a negative ended tool calls", ErrAgentLogRow)
 	}
 	return nil
 }
@@ -670,10 +776,13 @@ func (row LivenessRow) Validate() error {
 // Validate refuses a ready row whose declared identity is incomplete, and whose
 // coverage is not exactly the four agent-log collections.
 func (row SessionReadyRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
 	if row.Kind != "ready" {
 		return fmt.Errorf("%w: ready row kind %q", ErrAgentLogRow, row.Kind)
 	}
-	if row.Issue <= 0 || row.Step == "" || row.Instance == "" || row.InstructionDigest == "" {
+	if row.InstructionDigest == "" {
 		return fmt.Errorf("%w: ready row is incomplete", ErrAgentLogRow)
 	}
 	if err := checkAppendDestination(row.SassabyRoot, row.Leaf, "session"); err != nil {
@@ -692,6 +801,9 @@ func (row SessionReadyRow) Validate() error {
 
 // Validate refuses a stop row that carries no reason.
 func (row SessionStopRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
 	if row.Kind != "stop" {
 		return fmt.Errorf("%w: stop row kind %q", ErrAgentLogRow, row.Kind)
 	}
@@ -706,6 +818,9 @@ func (row SessionStopRow) Validate() error {
 
 // Validate refuses a summary row that carries no turn.
 func (row SummaryRow) Validate() error {
+	if err := row.RowHeader.Validate(); err != nil {
+		return err
+	}
 	if row.Turn <= 0 || row.ReqID == "" {
 		return fmt.Errorf("%w: summary row is incomplete", ErrAgentLogRow)
 	}

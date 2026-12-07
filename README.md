@@ -583,18 +583,23 @@ leaf of the Sassaby mount:
 ```sh
 ./bin/blesbok -config agents.json -instructions manifest.json ... \
   -agent-leaf /mnt/sassaby/orchestrator/00/00/00/01/orchestrator-00001491 \
+  -agent-issue-ref ayode-institute/orchestrator#1491 \
   -agent-issue 1491 -agent-instance instance-7 -agent-role agent-reviewer \
   -agent-pid 4242 -agent-step implemented
 ```
 
-Nothing is derived. The leaf, the issue, the instance and the pid are supplied by
-the launcher; blesbok never computes a leaf from a project and an issue number. An
-absent `-agent-leaf` is the OFF state, exactly as attribution is opt-in. Nothing
-else is inferred: an incomplete identity is refused before the router starts, and
-one instance serves exactly one issue (an `-agent-issue` that disagrees with
-`-attribution-issue`, or an agent log with no issue at all, is refused with no
-write). When neither issue flag is given, the issue is the number the supplied
-leaf's final eight digits carry, and its four shards must agree with that name.
+Nothing is derived. The leaf, the canonical issue, the instance and the pid are
+supplied by the launcher; blesbok never computes a leaf from a project and an
+issue number. An absent `-agent-leaf` is the OFF state, exactly as attribution is
+opt-in. Nothing else is inferred: an incomplete identity is refused before the
+router starts, and one instance serves exactly one issue (an `-agent-issue` that
+disagrees with `-attribution-issue`, or an agent log with no issue at all, is
+refused with no write). `-agent-issue-ref` is the canonical
+`owner/repository#number` every row carries; it is checked against the leaf, whose
+project and final eight digits must name the same repository and issue. When
+neither integer issue flag is given, the number still comes from the leaf, but
+the canonical ref is required: the owner is the one part of the address a leaf
+cannot encode.
 
 A launcher that cannot know the pid at startup omits `-agent-pid` and passes
 `-agent-token-env NAME`, the environment variable holding a control credential.
@@ -628,12 +633,15 @@ read-modify-write fallback:
 | Collection | Rows |
 |---|---|
 | `@provider` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
-| `@liveness` | state, verdict, `sinceStart` counters, completed turns, idle milliseconds, lost writes, live-link state |
-| `@session` | `ready` (issue, leaf, `sassabyRoot`, coverage, step, instance, instruction digest, environment variable NAMES) and `stop` (reason, exit code, wall time, lost writes) |
+| `@liveness` | state, verdict, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), idle milliseconds, lost writes, live-link state |
+| `@session` | `ready` (leaf, `sassabyRoot`, coverage, instruction digest, environment variable NAMES) and `stop` (reason, exit code, wall time, lost writes) |
 | `@summary` | one row per turn boundary: characters, tokens when reported, the longest gap, the verdict |
 
-`v` and `at` (RFC 3339 UTC) open every row, and the leaf row adds `srcSeq` and
-`srcDigest`: the SHA-256 of the journal entry's `data` bytes exactly as committed.
+Every row opens with the same header: `v`, `ts` (RFC 3339 UTC), the canonical
+`issue`, the writer's `run` and `host`, and the instance's `step`, `instance` and
+`agent`. `run` and `host` name the writing run, not a second copy of the instance.
+The leaf row adds `srcSeq` and `srcDigest`: the SHA-256 of the journal entry's
+`data` bytes exactly as committed.
 The invariant is therefore checkable from durable bytes alone — the leaf row cites
 the digest of the journal row it projects, and the journal row is the source of
 truth.
