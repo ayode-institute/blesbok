@@ -266,17 +266,59 @@ other direction, by the pre-existing suites, which pass unchanged at both heads
 | `TestAgentLogWriteFailureIsCountedNotFatal` | a lost write increments `logFailures` and never aborts the call |
 | `TestAgentLogOneIssueRule` | zero issues refused, two different issues refused, either input accepted alone |
 | `TestAgentLogWindowsSumToTheFinishRow` | `finish.chars` equals that request's own window sum, `cumulative` comes from the scope, the terminal is the provider's frame |
+| `TestAgentLogOnRealMount` (opt-in, `SASSABY_TEST_BINARY`) | append through `[_count]`, one file per collection, the watchdog's boundary selector, the relative `_live` link, and the digest read back through the mount |
 
-### Capability-blocked criteria (owner decisions, not closed here)
+### Measured on a live mount (the plan's K3 capability question)
 
-- The pin's `[_count]` append, the `._last` selectors and the relative `_live`
-  link are provable on a live FUSE mount only, which this host can run only under
-  `SASSABY_TEST_BINARY` (the existing opt-in integration tests). The append
-  primitive writes the selector path and its fixture asserts the exact bytes
-  written; the mount-side read-back is NOT proven here and is not claimed.
-- No rotation is implemented. One collection file grows for the life of a run,
-  bounded by the publish cadence rather than by size. This is the recorded risk of
-  §9/§11, not a capability claim.
+Validated on 2026-12-07 against a Sassaby build of the current source
+(`github.com/ayode-institute/sassaby` at `eb814f8`, built on this host), through
+`SASSABY_TEST_BINARY=<build> go test ./runstore ./cmd/blesbok`. `TestAgentLogOnRealMount`
+probes the capabilities FIRST and fails with a named capability message when one is
+missing, so a pin that cannot support the agent log says so instead of failing an
+assertion later.
+
+| Capability | Result |
+|---|---|
+| nested `mkdir -p` through the mount (the leaf tree) | works |
+| append through `<leaf>/@<collection>[_count]` | works; `._count` grows by exactly one per write |
+| the directory entry the append creates | one file per collection, WITHOUT the selector suffix: `@provider`, `@liveness`, `@session`, `@summary` |
+| boundary selector the watchdog reads (`@liveness[_last].verdict`, `@provider[_last].kind`) | works |
+| positional reads (`@provider._last`, `@provider[N]`, `._count`) | works |
+| relative symlink create / read / remove inside the mount (the `_live` claim) | works |
+| `srcDigest` read back through the mount | equals `sha256` of the journal entry's `data` member |
+
+Two things this measurement CHANGED in the implementation, both found only by
+running it:
+
+1. **A `[_count]` selector refuses `O_APPEND`** (`store.Open`: "O_APPEND on a
+   selected reference" is `EINVAL`). The selector IS the append, so the append now
+   opens `O_WRONLY|O_CREATE|O_TRUNC` on a mount (where `O_TRUNC` has no truncating
+   meaning and is how a writer asks for no read-back into memory) and keeps
+   `O_APPEND` in an ordinary directory, where alone it makes a second write a
+   second row. `appendOpenFlags` is capability detection, not a semantic fallback:
+   the plain-directory branch exists for fixtures only.
+2. **Directory fsync through the mount fails `EOPNOTSUPP`.** The mount owns its own
+   durability (the store fsyncs the collection and the directory it created), so
+   `AppendCollection` syncs the DIRECTORY only off a mount; a sync that failed the
+   append after the append had succeeded would have made every row look lost.
+
+**Host finding, for the launcher's owner.** The Sassaby binaries installed on this
+host predate the source fix and lack the boundary selectors:
+`/usr/local/bin/sassaby` (2026-11-26 05:09) refuses a nested `mkdir` through the
+mount at all, and `~/projects/sassaby/bin/sassaby` (2026-11-26 18:58) appends
+correctly but returns `EINVAL` for `[_last]`, `._last`, `[_first]` and `._first`
+(a fresh build of `eb814f8` serves all of them). A watchdog reading
+`@liveness[_last].verdict` therefore needs a build of `eb814f8` or later; the
+installed binaries were left untouched.
+
+### Owner decisions recorded
+
+- **Rotation: none, decided.** One collection file grows for the life of a run,
+  bounded by the publish cadence rather than by size. The operator accepted this on
+  2026-12-07 (§9/§11's recorded risk, not a capability claim).
+- **K3: closed by measurement** — the capabilities in the table above are proven on
+  a live mount, so the criteria merge with evidence rather than as
+  capability-blocked.
 - The tool-lifecycle feed (`endedToolCalls`, state `tool_run`) is owned outside
   this repository. The row omits the field, and the verdict does not depend on it.
 
