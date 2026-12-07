@@ -11,7 +11,8 @@
 // /healthz on a loopback listener, with a bearer token, an atomic ready
 // file and a parent-process watchdog.
 // - resolver (`-resolve-choice`): print one role's selected choice with no
-// external provider or paid-inference call.
+// paid-inference call. A `price` role reads its providers' own model catalogs,
+// because that is what the mode selects on; no prompt is sent to a model.
 package main
 
 import (
@@ -90,7 +91,7 @@ func run(args []string) error {
 	reportPath := flags.String("report", ".build/model-validation-report.json", "validation report the gateway binds to")
 	parentPID := flags.Int("parent-pid", 0, "exit when this process is gone")
 	tokenEnv := flags.String("token-env", defaultTokenEnv, "environment variable holding the bearer token")
-	resolveChoice := flags.Bool("resolve-choice", false, "resolve one role's choice and exit (no external provider call)")
+	resolveChoice := flags.Bool("resolve-choice", false, "resolve one role's choice and exit (no inference call; a `price` role reads its providers' model catalogs)")
 	role := flags.String("role", "", "role to resolve (with -resolve-choice)")
 	format := flags.String("format", "selector", "resolve-choice output: selector|fields|flags|json")
 	service := flags.Bool("service", false, "internal: serve after -resolve-choice validation")
