@@ -203,3 +203,110 @@ not deterministic remote-model reproduction or universal secret detection.
 Tests use fake local providers. No paid inference or live-provider compatibility
 validation was performed. The sample configuration and captured catalogs contain
 historical model metadata; validate an updated policy before live use.
+
+## Agent log: per-agent Sassaby records in one leaf (blesbok#1 + blesbok#2)
+
+Validated on Linux/amd64 with Go 1.27.4 on 2026-12-07.
+
+### What the change publishes
+
+An instance launched with `-agent-leaf` writes four collections into its issue
+leaf: `@provider` (attempt, 5 s delta windows, finish), `@liveness` (state,
+verdict, counters), `@session` (ready, stop) and `@summary` (one row per turn).
+Each collection is ONE Sassaby file appended through the mount's own `[_count]`
+selector. Each row is journaled first, marked `unprojected`, and only then
+appended; the leaf row's `srcDigest` is the SHA-256 of the journal entry's `data`
+member exactly as committed, so the provenance is checkable from durable bytes
+alone (`TestCanonicalPayloadIsTheJournalDataMember`).
+
+### Commands and results
+
+| Command | Result |
+|---|---|
+| `gofmt -l .` | empty |
+| `go vet ./...` | exit 0 |
+| `make check` (`gofmt`, `go vet`, `go test ./...`) | pass |
+| `go test ./...` | `cmd/blesbok` ok 17.7 s, `cmd/validate-models` ok 1.5 s, `durableroot` ok 0.004 s, `modelrouter` ok 20.0 s, `records` ok 0.010 s, `runstore` ok 13.1 s |
+| `go test -race ./...` | all six packages pass (see the commit's evidence note) |
+| `go build ./...` | ok |
+
+`make check` is new: this repository had no Makefile, so the three commands the
+contributor guide names had no single name to invoke. The target adds no check of
+its own, and `make race` runs the detector separately.
+
+### Fixtures
+
+Every fixture named here is in this change and is red at `b697aed`, which is the
+reviewed head: the symbols it exercises do not exist there, so the fixture cannot
+compile, let alone pass. The burden of "nothing else changed" is carried in the
+other direction, by the pre-existing suites, which pass unchanged at both heads
+(the only pre-existing assertion touched is the progress-scope fixture's
+`strings.Contains(body, "reasoning")`, which now matches the legitimate field name
+`reasoningChars`; it asserts on the observed payload instead).
+
+| Fixture | Pins |
+|---|---|
+| `TestClassifyDelta*`, `TestIdentitySet*` | one class per field, runes not bytes, malformed is an error, identity (not payload) decides |
+| `TestDeltaObserverSeesOneFramePerEvent` | a multi-line event is ONE frame; a comment-only event is a frame with no output; an identical payload on a distinct frame counts again; ordinals are per event |
+| `TestFrameCountMatchesTheAuditBlockRule` | the agent log's frame count equals the audit's own block rule over the same bytes (F4b) |
+| `TestProgressIdentityGateCountsFramesNotPayloads` | the identity gate counts work twice, the same frame once, and never advances `sequence` |
+| `TestProgressSnapshotCarriesClassCountersAdditively` | the wire keeps every existing field and adds the four |
+| `TestCanonicalPayloadIsTheJournalDataMember` | `sha256(journal data) == row.srcDigest`, canonical form idempotent, `<>&` escaped, provenance absent from the payload |
+| `TestCanonicalPayloadRefusesWhatTheRowCannotCarry` | non-object, `payload`/`large_record` at any depth, `srcSeq`/`srcDigest` |
+| `TestRecordRawIsTheOnlyWayIntoTheAgentLog` | the four collections are marked-only, and only they may be marked |
+| `TestRecordRawProjectsNothing` | a marked row leaves the live run tree byte-identical |
+| `TestReplayExcludesMarkedRowsAndRefusesAMissingMarker` | replay publishes no agent-log collection, the `@events` stream carries none, and a marked row that lost its marker is REFUSED (F11/F11c) |
+| `TestAppendCollectionAppendsOneRowPerWrite` | two appends, two lines, ONE file, exact bytes |
+| `TestAppendCollectionRefuses` | unknown collection, relative root, leaf outside the root, `@` component in the leaf, non-canonical row, two rows in one write, empty row |
+| `TestRecordSinkForwardsMarkedRowsVerbatim` | marked lines delivered verbatim, contiguous `sequence`, `bytes`/`sha256` cover the line, marker present, no projection target, closed member set |
+| `TestCheckMountRoot*`, `TestCheckLeaf*`, `TestCheckDeclaredLocations*` | the root and leaf grammars, the dot-leading component the default root has, the run-id refusal on both declared members |
+| `TestAgentLogReadyRowDeclaresBothLocations` | the ready row's declared `leaf`/`sassabyRoot` are the validated pair, `covers` is the four bare names, and the journal row is marked |
+| `TestAgentLogLivenessStatesAndVerdicts` | `starting → thinking → tool_input → idle`, `stalled` at the idle timeout, `dead` on a vanished pid at zero idle, `endedToolCalls` absent |
+| `TestAgentLogLiveClaimMatrix` | one RELATIVE link while ready, none after stop, a live claim refused, a dead claim replaced, link I/O failure counted with `liveLink:false` |
+| `TestAgentLogWriteFailureIsCountedNotFatal` | a lost write increments `logFailures` and never aborts the call |
+| `TestAgentLogOneIssueRule` | zero issues refused, two different issues refused, either input accepted alone |
+| `TestAgentLogWindowsSumToTheFinishRow` | `finish.chars` equals that request's own window sum, `cumulative` comes from the scope, the terminal is the provider's frame |
+
+### Capability-blocked criteria (owner decisions, not closed here)
+
+- The pin's `[_count]` append, the `._last` selectors and the relative `_live`
+  link are provable on a live FUSE mount only, which this host can run only under
+  `SASSABY_TEST_BINARY` (the existing opt-in integration tests). The append
+  primitive writes the selector path and its fixture asserts the exact bytes
+  written; the mount-side read-back is NOT proven here and is not claimed.
+- No rotation is implemented. One collection file grows for the life of a run,
+  bounded by the publish cadence rather than by size. This is the recorded risk of
+  §9/§11, not a capability claim.
+- The tool-lifecycle feed (`endedToolCalls`, state `tool_run`) is owned outside
+  this repository. The row omits the field, and the verdict does not depend on it.
+
+### Deviations from the plan's wording (recorded, not silent)
+
+1. **The leaf is absolute and shard-shaped.** `CheckLeaf` accepts
+   `<root>/<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>` — the form the
+   launcher already supplies and requires (klipspringer's `registry-leaf` is
+   validated absolute at its own boundary), and the plan's D6 said "relative".
+   The mount root is therefore a CONTAINMENT check (`AppendCollection` refuses a
+   leaf outside it) rather than a join base. Both declared members are still
+   checked once, together, against this run's id.
+2. **The content gate keeps its own fingerprint.** D1 asks
+   `reasoningProgress.observe` to delegate to `ClassifyDelta`; it does not, because
+   its content fingerprint is the pinned `/v1/progress` semantic (VO3) and the
+   class counts need the per-frame identity that fingerprint deliberately does
+   not carry. Counts come from `ClassifyDelta`; `Sequence` remains the content
+   gate's alone.
+3. **The attempt row is written when the attempt's facts exist**, i.e. at its end,
+   immediately before its finish row. The plan does not fix an ordering within an
+   attempt, and the fields an attempt row carries (`route`, `model`, `profile`,
+   `effort`, reported prompt tokens) are only all known then.
+4. **The `_live` claim lives at `<root>/_live/<project>-<8 digits>`**, a relative
+   symlink to the leaf. The design named the claim but not its directory; the
+   claim must be reachable without knowing the leaf, so it is one directory shared
+   by every instance under the mount.
+5. **`-agent-session` is not implemented.** D11's closed row schema has no member
+   for a session id, and F13 asserts each row's member set exactly; adding one
+   would break that assertion. The flag returns with a schema revision.
+6. **`-agent-model` is emitted only when supplied.** D5 allows inferring the
+   role's configured model; the row marks `model` optional and this change does
+   not resolve a choice at launch (which for a `price` role would contact the
+   provider catalogs).

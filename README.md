@@ -29,6 +29,7 @@ Linux is the supported platform.
 - [Progress and time limits](#progress-and-time-limits)
 - [Prompt cache](#prompt-cache)
 - [Run storage and directory structure](#run-storage-and-directory-structure)
+- [Agent log](#agent-log)
 - [Library](#library)
 - [Shared review correlation (prototype, #7817)](#shared-review-correlation-prototype-7817)
 - [Status and versioning](#status-and-versioning)
@@ -550,10 +551,86 @@ own record shape: a receiver learns what a row means from its `collection`, and
 this project names no other project in it. The bearer token is read from the named
 environment variable at post time; it is never a flag value.
 
+**A line may carry `"unprojected": true`** (an agent-log row, below). The receiver
+contract for such a line is narrow and additive:
+
+- The envelope is unchanged and its `version` stays `1`: the difference is one
+  optional member inside the `events` string. A receiver must not reject a line
+  for an unknown top-level member, and still keys a row's meaning on
+  `collection` + `data`.
+- A marked line has **no projection target**. Nothing in it addresses a
+  collection file — no `<run>/<collection>` and no `<leaf>/@<collection>` — and a
+  receiver must not write or project a path from one. Its `data` is the leaf
+  payload (counters, ids, state), never a projection row.
+- The one exception is the `@session` ready row, which declares `leaf` and
+  `sassabyRoot`: where THIS gateway wrote the leaf. They state a location, they
+  are not projection targets, and a receiver that needs the leaf reads them from
+  the ready row of the same run.
+- `bytes`/`sha256` still cover the exact `events` string.
+- `sequence` remains contiguous across marked and unmarked rows, so a receiver's
+  gap detection keeps working.
+
 A sink failure neither fails the request nor stops the run: the raw journal
 remains authoritative, the gateway keeps serving, the first failure is logged
 once and reported, and the same lines can be delivered again later. Omitting
 `-record-sink` leaves a standalone gateway that needs no collector at all.
+
+### Agent log
+
+An instance that is TOLD which leaf it owns publishes a per-agent log into that
+leaf of the Sassaby mount:
+
+```sh
+./bin/blesbok -config agents.json -instructions manifest.json ... \
+  -agent-leaf /mnt/sassaby/orchestrator/00/00/00/01/orchestrator-00001491 \
+  -agent-issue 1491 -agent-instance instance-7 -agent-pid 4242 \
+  -agent-step implemented
+```
+
+Nothing is derived. The leaf, the issue, the instance and the pid are supplied by
+the launcher; blesbok never computes a leaf from a project and an issue number. An
+absent `-agent-leaf` is the OFF state, exactly as attribution is opt-in. Nothing
+else is inferred: an incomplete identity is refused before the router starts, and
+one instance serves exactly one issue (an `-agent-issue` that disagrees with
+`-attribution-issue`, or an agent log with no issue at all, is refused with no
+write).
+
+Four collections are published, each **one Sassaby file appended through the
+mount's own `[_count]` selector** — never a directory of record segments, never a
+read-modify-write fallback:
+
+| Collection | Rows |
+|---|---|
+| `@provider` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
+| `@liveness` | state, verdict, `sinceStart` counters, completed turns, idle milliseconds, lost writes, live-link state |
+| `@session` | `ready` (issue, leaf, `sassabyRoot`, coverage, model, step, instance, instruction digest, environment variable NAMES) and `stop` (reason, exit code, wall time, lost writes) |
+| `@summary` | one row per turn boundary: characters, tokens when reported, the longest gap, the verdict |
+
+`v` and `at` (RFC 3339 UTC) open every row, and the leaf row adds `srcSeq` and
+`srcDigest`: the SHA-256 of the journal entry's `data` bytes exactly as committed.
+The invariant is therefore checkable from durable bytes alone — the leaf row cites
+the digest of the journal row it projects, and the journal row is the source of
+truth.
+
+`@liveness` states are `starting`, `thinking`, `tool_input`, `tool_run`, `idle`
+and `stopping`; verdicts are `working`, `stalled` and `dead`. A state change is
+published immediately and a tick publishes at least every 10 s, so a watchdog
+never waits a cadence to see the agent start working. `endedToolCalls` stays
+ABSENT until a tool-lifecycle feed exists: its absence is stated, never
+zero-filled, and the verdict never depends on it. The idle timeout is
+`-agent-idle-timeout` (default 20 m).
+
+The claim `<root>/_live/<project>-<8 digits>` is one relative symlink naming the
+leaf currently serving that issue. A claim whose target is still working refuses a
+launch — the only agent-log failure that does — while a stopped or dead claim is
+replaced. Every other publish failure is counted: it appears as `logFailures` in
+the next `@liveness` row and in the `@stop` row, and it never aborts a model call.
+
+A row is journaled marked (`"unprojected": true`) before it is appended, so the
+raw capture stays complete while no run-tree collection is derived from it, live
+or at replay. Replay refuses a marked row that lost its marker rather than
+projecting it, and the four collections above are reserved for the agent log:
+`Record` refuses them and `RecordRaw` refuses every other name.
 
 ### Permanent process identity
 
