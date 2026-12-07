@@ -19,6 +19,20 @@ const EventStreamVersion = 1
 
 // EventBatch is one posting of the event stream: the run identity and the
 // exact journal line, with a digest so a receiver can verify it.
+//
+// A line MAY carry the optional top-level member "unprojected":true — an
+// agent-log row. Such a row has NO projection target: nothing in it addresses a
+// collection file (no <run>/<collection>, no <leaf>/@<collection>), and a
+// receiver must not write or project a path from one. Its `data` is the leaf
+// payload (counters, ids, state), never a projection row. The only path-shaped
+// members a marked line may carry are the declared `leaf` and `sassabyRoot` of an
+// `@session` ready row, which state where THIS gateway wrote the leaf and are not
+// projection targets.
+//
+// The change is additive and the envelope version stays 1: a receiver must not
+// reject a line for an unknown top-level member, and keeps keying a row's meaning
+// on `collection` + `data`. Nothing about posting, retry, `bytes` or `sha256`
+// changes, and `sequence` stays contiguous across marked and unmarked rows.
 type EventBatch struct {
 	Version int    `json:"version"`
 	Run     string `json:"run"`
