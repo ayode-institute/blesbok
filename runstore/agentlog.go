@@ -284,11 +284,13 @@ func AppendCollection(root, leaf, collection string, row []byte) error {
 	if err := checkCanonicalRow(row); err != nil {
 		return err
 	}
+	_, _, mountErr := mountedSassaby(root)
+	mounted := mountErr == nil
 	path := filepath.Join(leaf, "@"+collection+"[_count]")
 	if err := os.MkdirAll(leaf, 0700); err != nil {
 		return fmt.Errorf("%w: %v", ErrAgentLogRow, err)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
+	f, err := os.OpenFile(path, appendOpenFlags(mounted)|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return fmt.Errorf("%w: open %s: %v", ErrAgentLogRow, path, err)
 	}
@@ -304,10 +306,35 @@ func AppendCollection(root, leaf, collection string, row []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: append %s: %v", ErrAgentLogRow, path, err)
 	}
+	if mounted {
+		// The mount owns its own durability: the store fsyncs the collection it
+		// appended to and the directory it created, and it does NOT support fsync on
+		// a directory itself (EOPNOTSUPP). Syncing the leaf path here would fail the
+		// append after it had already succeeded.
+		return nil
+	}
 	if err = syncDir(leaf); err != nil {
 		return fmt.Errorf("%w: sync %s: %v", ErrAgentLogRow, leaf, err)
 	}
 	return nil
+}
+
+// appendOpenFlags chooses the flags a collection append opens the selector with.
+//
+// On a Sassaby mount the SELECTOR is the append: the store appends exactly one
+// record per write and refuses `O_APPEND` on a selected reference outright, so
+// asking for it would be EINVAL. O_TRUNC is what it wants instead, and it has no
+// truncating meaning there — the append path ignores it, and asking for it is how
+// a writer says "I do not need the current contents in memory".
+//
+// In an ordinary directory there is no selector semantics to rely on, so O_APPEND
+// is what makes a second write a second row. That branch exists for fixtures: the
+// mount is the contract, and the real-mount test proves the append.
+func appendOpenFlags(mounted bool) int {
+	if mounted {
+		return os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	return os.O_WRONLY | os.O_CREATE | os.O_APPEND
 }
 
 // checkAppendDestination validates the pair an append addresses.
