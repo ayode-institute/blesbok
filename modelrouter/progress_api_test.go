@@ -58,7 +58,11 @@ func TestProgressScopeIsolationAndAuthentication(t *testing.T) {
 		}
 	}
 	got := doRequest(s.Handler(), "GET", "/v1/progress/"+a, testGatewayToken, "")
-	if got.Code != 200 || strings.Contains(got.Body.String(), "reasoning") {
+	// The scope reports counters, never the text they counted. The class fields
+	// added for the agent log are named reasoningChars/contentChars/toolArgChars,
+	// so the assertion is on the OBSERVED PAYLOAD rather than on a field name that
+	// now legitimately contains "reasoning".
+	if got.Code != 200 || strings.Contains(got.Body.String(), "new reasoning") {
 		t.Fatal(got.Body.String())
 	}
 	var decoded ProgressSnapshot

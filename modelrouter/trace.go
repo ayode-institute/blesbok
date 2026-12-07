@@ -789,7 +789,12 @@ func RequestIDFromContext(ctx context.Context) string {
 // "truncated" for an EOF without one, and "none" when the stream never
 // terminated.
 type StreamStats struct {
-	progress      func([]byte)
+	progress func([]byte)
+	// Delta is the per-EVENT observer: one call per blank-line-terminated SSE
+	// event, carrying the frame's identity and the rune counts it contributed by
+	// class. It is optional; with none installed the stream behaves exactly as it
+	// did before, and the counters that read it stay at zero.
+	Delta         func(FrameIdentity, DeltaCounts)
 	Heartbeats    int
 	ContentDeltas int
 	// BytesReceived is how many bytes the upstream stream delivered, measured at

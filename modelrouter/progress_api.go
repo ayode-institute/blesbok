@@ -24,11 +24,22 @@ const ProgressKeyHeader = "X-Blesbok-Progress-Scope"
 var progressKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
 
 // ProgressSnapshot contains counters only, never prompt or generated text.
+//
+// The four class fields are ADDITIVE: Sequence is still advanced by the content
+// fingerprint alone (so a repeated frame still reports the same sequence), while
+// Frames and the per-class character counts are advanced by the frame IDENTITY
+// gate. Two byte-identical payloads on two distinct frames are two units of work
+// and count twice; the same frame delivered twice is one.
 type ProgressSnapshot struct {
 	Version  int    `json:"version"`
 	Key      string `json:"key"`
 	Sequence uint64 `json:"sequence"`
 	Active   int    `json:"active"`
+
+	ReasoningChars int64 `json:"reasoningChars"`
+	ContentChars   int64 `json:"contentChars"`
+	ToolArgChars   int64 `json:"toolArgChars"`
+	Frames         int64 `json:"frames"`
 }
 
 type progressEntry struct {
@@ -36,6 +47,9 @@ type progressEntry struct {
 	role     string
 	updated  time.Time
 	seen     map[[32]byte]struct{}
+	// identities is the frame-identity gate: the same bound as the content
+	// fingerprint, and reset with the entry.
+	identities *IdentitySet
 }
 
 type progressRegistry struct {
@@ -65,7 +79,8 @@ func (p *progressRegistry) begin(key, role string) (func([]byte) (ProgressSnapsh
 		if len(p.entries) >= 64 {
 			return nil, nil, errors.New("progress scope capacity reached")
 		}
-		entry = &progressEntry{snapshot: ProgressSnapshot{Version: 1, Key: key}, role: role, seen: map[[32]byte]struct{}{}}
+		entry = &progressEntry{snapshot: ProgressSnapshot{Version: 1, Key: key}, role: role,
+			seen: map[[32]byte]struct{}{}, identities: NewIdentitySet(0)}
 		p.entries[key] = entry
 	}
 	if entry.role != role {
@@ -98,6 +113,31 @@ func (p *progressRegistry) begin(key, role string) (func([]byte) (ProgressSnapsh
 	return observe, finish, nil
 }
 
+// admit applies the IDENTITY gate to one completed frame. It never touches
+// Sequence, which the content gate alone advances, so the two dedupe notions stay
+// independent: a repeated frame on a new ordinal counts as work while reporting
+// the same progress sequence.
+func (p *progressRegistry) admit(key string, identity FrameIdentity, counts DeltaCounts) (ProgressSnapshot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry := p.entries[key]
+	if entry == nil {
+		return ProgressSnapshot{}, false
+	}
+	if entry.identities == nil {
+		entry.identities = NewIdentitySet(0)
+	}
+	if !entry.identities.Admit(identity) {
+		return entry.snapshot, false
+	}
+	entry.snapshot.Frames++
+	entry.snapshot.ReasoningChars += counts.Reasoning
+	entry.snapshot.ContentChars += counts.Content
+	entry.snapshot.ToolArgChars += counts.ToolArgs
+	entry.updated = time.Now()
+	return entry.snapshot, true
+}
+
 func (p *progressRegistry) snapshot(key string) ProgressSnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -120,19 +160,93 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.progress.snapshot(key))
 }
 
+// progressFramesKey carries the frame observer of one request: the instance's
+// scope (when this gateway is an agent-logging instance) and the caller's own
+// scope (when the header names one) both receive every completed frame.
+type progressFramesKey struct{}
+
 func (s *Server) bindProgress(r *http.Request, role string) (*http.Request, func(), error) {
 	key := r.Header.Get(ProgressKeyHeader)
-	if key == "" {
-		return r, func() {}, nil
+	finish := func() {}
+	var callbacks []func([]byte)
+	var frames []func(FrameIdentity, DeltaCounts)
+	if key != "" {
+		observe, done, err := s.progress.begin(key, role)
+		if err != nil {
+			return nil, nil, err
+		}
+		finish = done
+		callbacks = append(callbacks, func(data []byte) {
+			if snapshot, changed := observe(data); changed && s.router.observe != nil {
+				s.router.observe("progress", snapshot)
+			}
+		})
+		frames = append(frames, func(identity FrameIdentity, counts DeltaCounts) {
+			s.progress.admit(key, identity, counts)
+		})
 	}
+	if s.agentProgress != nil {
+		callbacks = append(callbacks, func(data []byte) { s.agentObserve(data) })
+		frames = append(frames, s.agentProgress.admit)
+	}
+	ctx := r.Context()
+	if len(callbacks) > 0 {
+		ctx = context.WithValue(ctx, progressCallbackKey{}, func(data []byte) {
+			for _, callback := range callbacks {
+				callback(data)
+			}
+		})
+	}
+	if len(frames) > 0 {
+		ctx = context.WithValue(ctx, progressFramesKey{}, func(identity FrameIdentity, counts DeltaCounts) {
+			for _, hook := range frames {
+				hook(identity, counts)
+			}
+		})
+	}
+	return r.WithContext(ctx), finish, nil
+}
+
+// agentProgress is the instance's own scope: ONE per instance (D3), fed by every
+// request this gateway serves, and read by the liveness rows.
+type agentProgressScope struct {
+	registry *progressRegistry
+	key      string
+}
+
+func (a *agentProgressScope) admit(identity FrameIdentity, counts DeltaCounts) {
+	a.registry.admit(a.key, identity, counts)
+}
+
+// Snapshot is the instance's current counters.
+func (a *agentProgressScope) Snapshot() ProgressSnapshot { return a.registry.snapshot(a.key) }
+
+// SetAgentLogScope opens the instance's progress scope. Every request then feeds
+// it, whether or not the caller named a scope of its own, so the liveness row
+// and the content sequence read the SAME counters the provider actually produced.
+func (s *Server) SetAgentLogScope(key, role string) error {
 	observe, finish, err := s.progress.begin(key, role)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	callback := func(data []byte) {
-		if snapshot, changed := observe(data); changed && s.router.observe != nil {
-			s.router.observe("progress", snapshot)
-		}
+	s.agentProgress = &agentProgressScope{registry: &s.progress, key: key}
+	s.agentObserve = func(data []byte) { observe(data) }
+	s.agentFinish = finish
+	return nil
+}
+
+// AgentLogSnapshot is the instance's counters, zero when no scope is open.
+func (s *Server) AgentLogSnapshot() ProgressSnapshot {
+	if s.agentProgress == nil {
+		return ProgressSnapshot{}
 	}
-	return r.WithContext(context.WithValue(r.Context(), progressCallbackKey{}, callback)), finish, nil
+	return s.agentProgress.Snapshot()
+}
+
+// CloseAgentLogScope releases the instance's scope.
+func (s *Server) CloseAgentLogScope() {
+	if s.agentFinish != nil {
+		s.agentFinish()
+		s.agentFinish = nil
+	}
 }

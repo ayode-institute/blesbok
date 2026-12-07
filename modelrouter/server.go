@@ -28,9 +28,15 @@ import (
 type Server struct {
 	progress    progressRegistry
 	allowedRole string
-	cfg         *Config
-	router      *Router
-	token       string
+	// agentProgress is this instance's OWN progress scope when the gateway is
+	// agent-logging: one scope, fed by every request it serves, and read by the
+	// liveness rows so they never recompute what the registry already measured.
+	agentProgress *agentProgressScope
+	agentObserve  func([]byte)
+	agentFinish   func()
+	cfg           *Config
+	router        *Router
+	token         string
 	// trace is the record sink for calls, payloads and caller-visible errors.
 	// Nil disables file records; the routing line still carries the same facts.
 	trace *PayloadRecorder
