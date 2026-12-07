@@ -111,6 +111,83 @@ func TestDeferredAgentIdentityRefusesAChangedProcess(t *testing.T) {
 	}
 }
 
+// An observer may log beside a live worker on the same leaf, while the worker's
+// single slot still refuses a second worker. The liveness row names the
+// instance, so each side's claim reads its own verdict.
+func TestObserverClaimSharesTheLeafWithALiveWorker(t *testing.T) {
+	worker, _ := openFixture(t)
+	if err := os.MkdirAll(worker.leaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(worker.leaf+"/@liveness", []byte(`{"instance":"instance-fixture","verdict":"working"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if lastInstanceVerdict(mustRead(t, worker.leaf, "@liveness"), worker.options.instance) != "working" {
+		t.Fatal("the worker's liveness row is not attributable to its instance")
+	}
+
+	observerOptions, observerStore := agentLogFixtureFor(t, worker)
+	observerOptions.instance = "observer-fixture"
+	observerOptions.observer = true
+	observer, err := openAgentLog(observerStore, observerOptions)
+	if err != nil {
+		t.Fatalf("an observer was refused beside a live worker: %v", err)
+	}
+	if observer.link == worker.link {
+		t.Fatal("the observer took the worker's claim slot")
+	}
+	if !observer.liveLink {
+		t.Fatal("the observer has no live claim")
+	}
+	// The observer's own liveness makes its slot live for the duplicate check.
+	if err := os.WriteFile(worker.leaf+"/@liveness", append(mustRead(t, worker.leaf, "@liveness"),
+		[]byte(`{"instance":"observer-fixture","verdict":"working"}`+"\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The worker slot still refuses a second worker.
+	secondOptions, secondStore := agentLogFixtureFor(t, worker)
+	if _, err := openAgentLog(secondStore, secondOptions); !errors.Is(err, ErrAgentLogClaim) {
+		t.Fatalf("a second worker was accepted: %v", err)
+	}
+	// An observer with the same instance refuses its own live slot.
+	sameOptions, sameStore := agentLogFixtureFor(t, worker)
+	sameOptions.instance = observerOptions.instance
+	sameOptions.observer = true
+	if _, err := openAgentLog(sameStore, sameOptions); !errors.Is(err, ErrAgentLogClaim) {
+		t.Fatalf("the same observer instance was accepted twice: %v", err)
+	}
+
+	observer.Stop("test", 0)
+	worker.Stop("test", 0)
+}
+
+func mustRead(t *testing.T, leaf, collection string) []byte {
+	t.Helper()
+	body, err := os.ReadFile(leaf + "/" + collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+// A stale worker claim is judged by the owner instance's verdict, not by
+// whichever instance wrote the shared liveness collection last.
+func TestStaleClaimReadsTheOwnerInstance(t *testing.T) {
+	rows := `{"instance":"worker-A","verdict":"dead"}
+{"instance":"observer-B","verdict":"working"}
+`
+	if got := lastInstanceVerdict([]byte(rows), "worker-A"); got != "dead" {
+		t.Fatalf("worker verdict = %q", got)
+	}
+	if got := lastInstanceVerdict([]byte(rows), "observer-B"); got != "working" {
+		t.Fatalf("observer verdict = %q", got)
+	}
+	if got := lastInstanceVerdict([]byte(rows), "missing"); got != "" {
+		t.Fatalf("a missing instance produced %q", got)
+	}
+}
+
 // The closed gateway answers only the declaration route until the identity is
 // accepted; the declaration credential is not the gateway token.
 func TestDeferredGateRefusesEverythingUntilDeclared(t *testing.T) {

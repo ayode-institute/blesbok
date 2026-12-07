@@ -73,6 +73,8 @@ type agentLogOptions struct {
 	issue        int64
 	instance     string
 	step         string
+	agent        string
+	observer     bool
 	pid          int
 	parentPID    int
 	controlToken string
@@ -97,6 +99,9 @@ func (o agentLogOptions) validate() error {
 	}
 	if o.step == "" {
 		missing = append(missing, "-agent-step")
+	}
+	if o.agent == "" {
+		missing = append(missing, "-agent-role")
 	}
 	if o.pid <= 0 {
 		// Deferred identity: the agent does not exist yet. The gateway starts
@@ -212,7 +217,11 @@ type agentLog struct {
 	admit    func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool
 	liveLink bool
 	link     string
-	liveRoot string
+	// ownerPath names the claim's owner record beside the link. It carries the
+	// instance that took the claim, so a stale check can read that instance's
+	// liveness instead of whichever instance wrote last.
+	ownerPath string
+	liveRoot  string
 	// started says the cadence goroutine is running, so Stop knows whether there
 	// is a goroutine to drain before it publishes the stop row.
 	started bool
@@ -239,6 +248,17 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 	if err != nil {
 		return nil, err
 	}
+	// A worker claims the leaf's single slot. An observer claims a slot scoped to
+	// its own instance, so it can log beside a live worker on the same leaf
+	// without either being mistaken for the other.
+	liveKey := filepath.Base(options.leaf)
+	if options.observer {
+		// The instance id is launcher-supplied and need not be a filename. A
+		// digest keeps the observer's slot stable and safe without changing the
+		// identity the rows carry.
+		sum := sha256.Sum256([]byte(options.instance))
+		liveKey += "-observer-" + hex.EncodeToString(sum[:])[:16]
+	}
 	log := &agentLog{
 		store:       store,
 		options:     options,
@@ -251,7 +271,8 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		state:       "starting",
 		startedAt:   time.Now(),
 		liveRoot:    filepath.Join(options.root, "_live"),
-		link:        filepath.Join(options.root, "_live", filepath.Base(options.leaf)),
+		link:        filepath.Join(options.root, "_live", liveKey),
+		ownerPath:   filepath.Join(options.root, "_live", liveKey+".owner"),
 		stop:        make(chan struct{}),
 		sample:      make(chan struct{}, 1),
 		done:        make(chan struct{}),
@@ -308,6 +329,7 @@ func (l *agentLog) ready() error {
 		Leaf:              l.leaf,
 		Covers:            runstore.RowCoverNames(),
 		Step:              l.options.step,
+		Agent:             l.options.agent,
 		Instance:          l.options.instance,
 		InstructionDigest: l.instruction,
 		EnvNames:          append([]string(nil), l.options.envNames...),
@@ -760,9 +782,14 @@ func (l *agentLog) Sample() error {
 		ProgressSeq: sequence,
 	}
 	turns, live := l.turns, l.liveLink
+	pid := l.pid
 	l.mu.Unlock()
 	row := runstore.LivenessRow{
 		RowHeader:      runstore.NewRowHeader(now),
+		Agent:          l.options.agent,
+		Step:           l.options.step,
+		Instance:       l.options.instance,
+		PID:            pid,
 		State:          state,
 		Verdict:        verdict,
 		SinceStart:     snapshot,
@@ -821,6 +848,16 @@ func (l *agentLog) run() {
 	}
 }
 
+// claimOwner is the record beside a live link that names the instance holding
+// it. The link names the SLOT, not the instance, so a stale check needs this to
+// read the right instance's liveness when observers share the leaf.
+type claimOwner struct {
+	Version  int    `json:"version"`
+	Instance string `json:"instance"`
+	Agent    string `json:"agent"`
+	LiveKey  string `json:"liveKey"`
+}
+
 // claim takes the live link, refusing only when another LIVE instance holds it.
 func (l *agentLog) claim() error {
 	if err := os.MkdirAll(l.liveRoot, 0700); err != nil {
@@ -842,11 +879,19 @@ func (l *agentLog) claim() error {
 			if err := os.Remove(l.link); err != nil {
 				return fmt.Errorf("%w: %v", ErrAgentLogClaim, err)
 			}
+			_ = os.Remove(l.ownerPath)
 		}
 	}
 	if err := os.Symlink(target, l.link); err != nil {
 		l.recordFailure()
 		return nil
+	}
+	if encoded, err := json.Marshal(claimOwner{Version: 1, Instance: l.options.instance, Agent: l.options.agent, LiveKey: filepath.Base(l.link)}); err == nil {
+		if err := os.WriteFile(l.ownerPath, encoded, 0600); err != nil {
+			l.recordFailure()
+		}
+	} else {
+		l.recordFailure()
 	}
 	l.mu.Lock()
 	l.liveLink = true
@@ -856,11 +901,10 @@ func (l *agentLog) claim() error {
 
 // staleClaim reports whether the existing claim's target has stopped. An
 // unreadable or absent target is stale: a claim nobody can resolve is a claim
-// nobody is honouring.
+// nobody is honouring. The owner record names the instance that took the claim,
+// so the liveness verdict read here is that instance's, not whichever instance
+// wrote the shared collection last.
 func (l *agentLog) staleClaim() bool {
-	if l.linkTarget() == l.leaf {
-		return true
-	}
 	current, err := os.Readlink(l.link)
 	if err != nil {
 		return true
@@ -873,7 +917,22 @@ func (l *agentLog) staleClaim() bool {
 	if err != nil {
 		return true
 	}
-	return lastVerdict(data) != "working" && lastVerdict(data) != "stalled"
+	owner := ""
+	if encoded, err := os.ReadFile(l.ownerPath); err == nil {
+		var record claimOwner
+		if json.Unmarshal(encoded, &record) == nil {
+			owner = record.Instance
+		}
+	}
+	if owner == "" {
+		// An older claim, or a claim whose owner record was lost. Fall back to the
+		// collection's last verdict; a claim that cannot name its owner must not
+		// be replaced while the leaf still looks live.
+		verdict := lastVerdict(data)
+		return verdict != "working" && verdict != "stalled"
+	}
+	verdict := lastInstanceVerdict(data, owner)
+	return verdict != "working" && verdict != "stalled"
 }
 
 func (l *agentLog) linkTarget() string {
@@ -896,6 +955,26 @@ func lastVerdict(data []byte) string {
 			Verdict string `json:"verdict"`
 		}
 		if json.Unmarshal([]byte(lines[index]), &row) == nil && row.Verdict != "" {
+			return row.Verdict
+		}
+	}
+	return ""
+}
+
+// lastInstanceVerdict reads the newest liveness row belonging to one instance.
+// A shared leaf interleaves instances; the newest row as a whole may belong to
+// an observer, so the claim must select by identity rather than by position.
+func lastInstanceVerdict(data []byte, instance string) string {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		var row struct {
+			Instance string `json:"instance"`
+			Verdict  string `json:"verdict"`
+		}
+		if json.Unmarshal([]byte(lines[index]), &row) != nil {
+			continue
+		}
+		if row.Instance == instance && row.Verdict != "" {
 			return row.Verdict
 		}
 	}
@@ -936,6 +1015,14 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 		if l.linkTarget() == l.leaf {
 			if err := os.Remove(l.link); err != nil {
 				l.recordFailure()
+			}
+			if encoded, err := os.ReadFile(l.ownerPath); err == nil {
+				var owner claimOwner
+				if json.Unmarshal(encoded, &owner) == nil && owner.Instance == l.options.instance {
+					if err := os.Remove(l.ownerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+						l.recordFailure()
+					}
+				}
 			}
 		}
 		l.mu.Lock()

@@ -583,8 +583,8 @@ leaf of the Sassaby mount:
 ```sh
 ./bin/blesbok -config agents.json -instructions manifest.json ... \
   -agent-leaf /mnt/sassaby/orchestrator/00/00/00/01/orchestrator-00001491 \
-  -agent-issue 1491 -agent-instance instance-7 -agent-pid 4242 \
-  -agent-step implemented
+  -agent-issue 1491 -agent-instance instance-7 -agent-role agent-reviewer \
+  -agent-pid 4242 -agent-step implemented
 ```
 
 Nothing is derived. The leaf, the issue, the instance and the pid are supplied by
@@ -613,6 +613,13 @@ of `-parent-pid`, with the declared start ticks and boot id matching
 declaration is idempotent, a different pid is a conflict. The recorded identity,
 not bare `/proc` existence, is what `@liveness` later uses for `alive`/`dead`, so
 a reused pid cannot be read as the same agent.
+
+An observer — a supervisor judging a step while the worker that produced the
+answer is still live — passes `-agent-observer`. It claims a slot scoped to its
+own instance, so it publishes beside the worker on the same leaf instead of
+replacing it or being refused by it. Every `@liveness` row names its instance,
+agent and step, and a reader selects its own instance rather than whatever row
+the shared collection wrote last.
 
 Four collections are published, each **one Sassaby file appended through the
 mount's own `[_count]` selector** — never a directory of record segments, never a

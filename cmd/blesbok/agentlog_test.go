@@ -38,7 +38,8 @@ func agentLogFixture(t *testing.T) (agentLogOptions, *runstore.Store) {
 	t.Cleanup(func() { _ = store.Close() })
 	return agentLogOptions{
 		leaf: leaf, root: root, issue: 7, instance: "instance-fixture", step: "planned-13",
-		pid: 4242, idleTimeout: 20 * time.Minute, instructions: instructions,
+		agent: "agent-reviewer",
+		pid:   4242, idleTimeout: 20 * time.Minute, instructions: instructions,
 		envNames: []string{"MODELROUTER_AUTH_TOKEN"},
 	}, store
 }

@@ -113,6 +113,8 @@ func run(args []string) error {
 	agentInstance := flags.String("agent-instance", "", "instance id of this agent (agent-log mode)")
 	agentPID := flags.Int("agent-pid", 0, "pid of the agent process this gateway serves (agent-log mode; omit to accept it after startup)")
 	agentStep := flags.String("agent-step", "", "route step this agent is executing (agent-log mode)")
+	agentRole := flags.String("agent-role", "", "agent role this instance runs (agent-log mode)")
+	agentObserver := flags.Bool("agent-observer", false, "this instance is an observer and claims a slot scoped to its instance (agent-log mode)")
 	agentTokenEnv := flags.String("agent-token-env", "", "environment variable holding the bearer token that may declare a deferred agent identity (agent-log mode)")
 	agentIdle := flags.Duration("agent-idle-timeout", agentLogDefaultIdleTimeout, "silence after which the instance is idle and its verdict stalled (agent-log mode)")
 	instructions := flags.String("instructions", "", "required instruction-bundle manifest (serve mode)")
@@ -155,6 +157,7 @@ func run(args []string) error {
 	}
 	agentLogs := agentLogOptions{
 		leaf: *agentLeaf, issue: *agentIssue, instance: *agentInstance, step: *agentStep,
+		agent: *agentRole, observer: *agentObserver,
 		pid: *agentPID, parentPID: *parentPID, idleTimeout: *agentIdle,
 		instructions: *instructions,
 	}

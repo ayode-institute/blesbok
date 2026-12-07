@@ -533,6 +533,10 @@ type SinceStart struct {
 // depend on it, so its absence is stated rather than zero-filled.
 type LivenessRow struct {
 	RowHeader
+	Agent          string     `json:"agent,omitempty"`
+	Step           string     `json:"step,omitempty"`
+	Instance       string     `json:"instance,omitempty"`
+	PID            int        `json:"pid,omitempty"`
 	State          string     `json:"state"`
 	Verdict        string     `json:"verdict"`
 	SinceStart     SinceStart `json:"sinceStart"`
@@ -553,6 +557,7 @@ type SessionReadyRow struct {
 	Leaf              string   `json:"leaf"`
 	Covers            []string `json:"covers"`
 	Step              string   `json:"step"`
+	Agent             string   `json:"agent,omitempty"`
 	Instance          string   `json:"instance"`
 	InstructionDigest string   `json:"instructionDigest"`
 	EnvNames          []string `json:"envNames"`
