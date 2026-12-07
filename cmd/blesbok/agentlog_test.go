@@ -414,6 +414,18 @@ func TestAgentLogWindowsSumToTheFinishRow(t *testing.T) {
 	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-2", Ordinal: 1},
 		modelrouter.DeltaCounts{Reasoning: 5})
 	log.flush()
+	// F5: the records carry COUNTS. The classifier is handed the frame's text and
+	// keeps none of it, so no provider output, prompt or tool argument can appear
+	// in a row.
+	raw, err := os.ReadFile(filepath.Join(log.leaf, "@provider[_count]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"hello", "world", "tool-arguments"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("provider rows carry %q", forbidden)
+		}
+	}
 	rows := leafRows(t, log.leaf, "provider")
 	var deltaChars int64
 	var deltaFrames int64
