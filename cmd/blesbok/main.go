@@ -167,7 +167,7 @@ func run(args []string) error {
 			return err
 		}
 		agentLogs.issue = issue
-		names := []string{*tokenEnv, *recordSinkTokenEnv, defaultTokenEnv, alternateTokenEnv, *redactEnv}
+		names := []string{*tokenEnv, *recordSinkTokenEnv, defaultTokenEnv, alternateTokenEnv}
 		names = append(names, strings.Split(*redactEnv, ",")...)
 		for _, provider := range cfg.Providers {
 			names = append(names, provider.APIKeyEnv)
