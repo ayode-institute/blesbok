@@ -345,9 +345,12 @@ installed binaries were left untouched.
    symlink to the leaf. The design named the claim but not its directory; the
    claim must be reachable without knowing the leaf, so it is one directory shared
    by every instance under the mount.
-5. **`-agent-session` is not implemented.** D11's closed row schema has no member
-   for a session id, and F13 asserts each row's member set exactly; adding one
-   would break that assertion. The flag returns with a schema revision.
+5. **`-agent-session` is REMOVED.** D11's closed row schema has no member for a
+   session id and F13 asserts each row's member set exactly, so the value would
+   have had nowhere to go and the flag would have been accepted and silently
+   discarded. The instance id is the launch identity; the caller's session/run
+   identity is `-attribution-run-id`. Re-adding it means adding `session` to the
+   ready row, to D11's closed set and to F13's expectation in one change.
 6. **`-agent-model` and the ready row's `model` are REMOVED.** D5 allowed a
    declared model, inferred from the role's config when the flag was absent. A
    declared value that can disagree with the model an attempt actually resolved is
