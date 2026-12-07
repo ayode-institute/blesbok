@@ -174,9 +174,15 @@ type agentLog struct {
 	// progressSource reads the gateway scope's own content sequence: the row
 	// reports what the registry measured instead of recomputing it.
 	progressSource func() uint64
-	liveLink       bool
-	link           string
-	liveRoot       string
+	// admit is the gateway's frame-identity gate. The agent log asks it rather
+	// than keeping a second gate, so "new work" means one thing in both places.
+	admit    func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool
+	liveLink bool
+	link     string
+	liveRoot string
+	// started says the cadence goroutine is running, so Stop knows whether there
+	// is a goroutine to drain before it publishes the stop row.
+	started bool
 
 	failures atomic.Int64
 	// endedToolCalls is nil until a tool-lifecycle feed exists. The verdict never
@@ -307,20 +313,15 @@ func (l *agentLog) Failures() int64 { return l.failures.Load() }
 // ObserveFrame is the router's delta observer: one call per completed SSE event.
 func (l *agentLog) ObserveFrame(identity modelrouter.FrameIdentity, counts modelrouter.DeltaCounts) {
 	now := l.now()
-	l.mu.Lock()
-	l.frames++
-	l.chars.Reasoning += counts.Reasoning
-	l.chars.Content += counts.Content
-	l.chars.ToolArgs += counts.ToolArgs
-	grew := counts.Output() > 0
-	changed := false
-	if grew {
-		l.lastGrowth = now
-		if l.state != "stopping" && l.state != "thinking" {
-			l.state = "thinking"
-			changed = true
-		}
+	admitted := true
+	if l.admit != nil {
+		admitted = l.admit(identity, counts)
 	}
+	l.mu.Lock()
+	// EVERY frame is a frame, including a repeat of one already counted: the audit
+	// counts the block too, and a frame count that disagreed with it would make the
+	// two records disagree about the stream itself.
+	l.frames++
 	window := l.windows[identity.RequestID]
 	if window == nil {
 		window = &deltaWindow{last: now}
@@ -332,13 +333,41 @@ func (l *agentLog) ObserveFrame(identity modelrouter.FrameIdentity, counts model
 		}
 	}
 	window.last = now
+	window.frames++
+	if !admitted {
+		// The same frame again is not new work: its characters are already in the
+		// counters, and the window states how many repeats it dropped.
+		window.deduped++
+		l.mu.Unlock()
+		return
+	}
+	l.chars.Reasoning += counts.Reasoning
+	l.chars.Content += counts.Content
+	l.chars.ToolArgs += counts.ToolArgs
 	window.reasoning += counts.Reasoning
 	window.content += counts.Content
 	window.toolArgs += counts.ToolArgs
 	window.totalReasoning += counts.Reasoning
 	window.totalContent += counts.Content
 	window.totalToolArgs += counts.ToolArgs
-	window.frames++
+	changed := false
+	if counts.Output() > 0 {
+		l.lastGrowth = now
+		if l.state != "stopping" {
+			// The class that grew tells the state: tool arguments are `tool_input`,
+			// model prose is `thinking`. `tool_run` belongs to the tool-lifecycle
+			// feed, which this repository does not own (D3), so nothing here invents
+			// it.
+			next := "thinking"
+			if counts.ToolArgs > 0 && counts.ToolArgs >= counts.Content+counts.Reasoning {
+				next = "tool_input"
+			}
+			if l.state != next {
+				l.state = next
+				changed = true
+			}
+		}
+	}
 	l.mu.Unlock()
 	if changed {
 		// A state change is published immediately as well as on the tick: a
@@ -514,14 +543,16 @@ func (l *agentLog) Sample() error {
 	alive := l.processAlive()
 	l.mu.Lock()
 	idle := now.Sub(l.lastGrowth)
+	// The observer's state is PRESERVED: it is the only place that knows whether
+	// the growth was model prose (`thinking`) or tool arguments (`tool_input`).
+	// Sampling overrides it only for the two facts it owns: silence and death.
 	state := l.state
 	if !alive {
 		state = "idle"
-	} else if state != "stopping" && state != "starting" {
-		switch {
-		case idle >= l.options.idleTimeout:
+	} else if state != "stopping" {
+		if idle >= l.options.idleTimeout {
 			state = "idle"
-		default:
+		} else if state == "starting" && l.frames > 0 {
 			state = "thinking"
 		}
 	}
@@ -562,6 +593,15 @@ func (l *agentLog) Sample() error {
 	return l.emit("liveness", row)
 }
 
+// SetFrameGate installs the gateway's frame-identity gate and the reader for its
+// content sequence.
+func (l *agentLog) SetFrameGate(admit func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool, sequence func() uint64) {
+	l.mu.Lock()
+	l.admit = admit
+	l.progressSource = sequence
+	l.mu.Unlock()
+}
+
 // SetProgressSource installs the reader for the gateway scope's content sequence.
 // It is a source rather than a value because the sequence moves while the run is
 // in progress.
@@ -573,6 +613,9 @@ func (l *agentLog) SetProgressSource(source func() uint64) {
 
 // run drives the two cadences until Stop closes the writer.
 func (l *agentLog) run() {
+	l.mu.Lock()
+	l.started = true
+	l.mu.Unlock()
 	defer close(l.done)
 	window := time.NewTicker(agentLogWindow)
 	defer window.Stop()
@@ -677,6 +720,14 @@ func lastVerdict(data []byte) string {
 func (l *agentLog) Stop(reason string, exitCode int) {
 	l.stopOnce.Do(func() {
 		close(l.stop)
+		// The cadences stop FIRST: a tick that landed after the stop row would
+		// publish the instance as live again.
+		l.mu.Lock()
+		started := l.started
+		l.mu.Unlock()
+		if started {
+			<-l.done
+		}
 		l.mu.Lock()
 		l.state = "stopping"
 		l.mu.Unlock()

@@ -204,22 +204,24 @@ func TestAgentLogLivenessStatesAndVerdicts(t *testing.T) {
 	}
 
 	samples := []struct {
-		advance time.Duration
-		frame   bool
-		state   string
-		verdict string
+		advance  time.Duration
+		frame    modelrouter.DeltaCounts
+		hasFrame bool
+		state    string
+		verdict  string
 	}{
-		{0, false, "starting", "working"},
-		{time.Second, true, "thinking", "working"},
-		{time.Minute, false, "thinking", "working"},
+		{0, modelrouter.DeltaCounts{}, false, "starting", "working"},
+		{time.Second, modelrouter.DeltaCounts{Content: 4}, true, "thinking", "working"},
+		// Tool arguments growing is `tool_input`, not `thinking`.
+		{time.Second, modelrouter.DeltaCounts{ToolArgs: 12}, true, "tool_input", "working"},
+		{time.Minute, modelrouter.DeltaCounts{}, false, "tool_input", "working"},
 		// One second past the idle timeout, with the pid still alive.
-		{log.options.idleTimeout, false, "idle", "stalled"},
+		{log.options.idleTimeout, modelrouter.DeltaCounts{}, false, "idle", "stalled"},
 	}
 	for index, sample := range samples {
 		clock = clock.Add(sample.advance)
-		if sample.frame {
-			log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 1},
-				modelrouter.DeltaCounts{Content: 4})
+		if sample.hasFrame {
+			log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: index + 1}, sample.frame)
 		}
 		if err := log.Sample(); err != nil {
 			t.Fatalf("sample %d: %v", index, err)
@@ -459,5 +461,37 @@ func TestAgentLogWindowsSumToTheFinishRow(t *testing.T) {
 	}
 	if terminal.Kind != "stop" || terminal.Source != "provider" {
 		t.Fatalf("terminal = %+v", terminal)
+	}
+}
+
+// F4: the same frame three times is one piece of work; two frames with an
+// identical payload are two. Every frame is still a FRAME (the audit counts the
+// block), so the window says three frames, ten characters and two repeats dropped.
+func TestAgentLogCountsAFrameOnceAndAFrameIsStillAFrame(t *testing.T) {
+	log, _ := openFixture(t)
+	gate := modelrouter.NewIdentitySet(0)
+	log.admit = func(identity modelrouter.FrameIdentity, _ modelrouter.DeltaCounts) bool {
+		return gate.Admit(identity)
+	}
+	for repeat := 0; repeat < 3; repeat++ {
+		log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 1},
+			modelrouter.DeltaCounts{Content: 10})
+	}
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 2},
+		modelrouter.DeltaCounts{Content: 10})
+	log.flush()
+	rows := leafRows(t, log.leaf, "provider")
+	if len(rows) != 1 {
+		t.Fatalf("provider rows = %d, want one window", len(rows))
+	}
+	row := rows[0]
+	if frames := rowInt(t, row, "frames"); frames != 4 {
+		t.Fatalf("frames = %d, want 4 (every frame is a frame)", frames)
+	}
+	if chars := rowInt(t, row, "chars"); chars != 20 {
+		t.Fatalf("chars = %d, want 20 (the repeated frame counted once)", chars)
+	}
+	if deduped := rowInt(t, row, "deduped"); deduped != 2 {
+		t.Fatalf("deduped = %d, want 2", deduped)
 	}
 }
