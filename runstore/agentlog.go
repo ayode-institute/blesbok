@@ -534,6 +534,14 @@ func ParseIssueRef(ref string) (repository string, number int64, err error) {
 	return ref[:hash], number, nil
 }
 
+// normalizeProject applies the address function's project rule: dots become
+// hyphens and the name is lowercased. A canonical issue keeps the repository's
+// dots, so the two forms must be normalized before they are compared.
+func normalizeProject(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	return strings.ReplaceAll(name, ".", "-")
+}
+
 // CheckIssueRef proves that the canonical issue a launch declares is the issue
 // its leaf addresses. The leaf supplies the project and the number; the owner is
 // the one piece it cannot supply, and it comes from the launcher. Two
@@ -551,7 +559,7 @@ func CheckIssueRef(ref, project string, number int64) error {
 	if index := strings.LastIndexByte(repository, '/'); index >= 0 {
 		name = repository[index+1:]
 	}
-	if name != project {
+	if normalizeProject(name) != normalizeProject(project) {
 		return fmt.Errorf("%w: issue %q names repository %q but the leaf's project is %q", ErrAgentLogRow, ref, name, project)
 	}
 	return nil

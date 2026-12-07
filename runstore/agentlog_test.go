@@ -716,6 +716,14 @@ func TestCheckIssueRefProvesTheLeafAddress(t *testing.T) {
 	if err := CheckIssueRef("ayode-institute/blesbok#2", "blesbok", 2); err != nil {
 		t.Fatalf("a matching ref was refused: %v", err)
 	}
+	// The leaf project is the repository name with dots replaced by hyphens; the
+	// canonical issue keeps the dots. Both written forms normalize to the same
+	// address.
+	for _, project := range []string{"codermerlin-academy-backend", "codermerlin.academy-backend"} {
+		if err := CheckIssueRef("ayode-institute/codermerlin.academy-backend#2", project, 2); err != nil {
+			t.Fatalf("a dotted repository was refused against project %q: %v", project, err)
+		}
+	}
 	for name, ref := range map[string]string{
 		"another number":   "ayode-institute/blesbok#3",
 		"another repo":     "ayode-institute/klipspringer#2",
