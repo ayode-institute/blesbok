@@ -559,6 +559,7 @@ type SessionReadyRow struct {
 	Step              string   `json:"step"`
 	Agent             string   `json:"agent,omitempty"`
 	Instance          string   `json:"instance"`
+	LiveKey           string   `json:"liveKey,omitempty"`
 	InstructionDigest string   `json:"instructionDigest"`
 	EnvNames          []string `json:"envNames"`
 	SassabyRoot       string   `json:"sassabyRoot"`
@@ -569,6 +570,8 @@ type SessionReadyRow struct {
 type SessionStopRow struct {
 	RowHeader
 	Kind        string `json:"kind"`
+	Instance    string `json:"instance,omitempty"`
+	LiveKey     string `json:"liveKey,omitempty"`
 	Reason      string `json:"reason"`
 	ExitCode    int    `json:"exitCode"`
 	WallMs      int64  `json:"wallMs"`

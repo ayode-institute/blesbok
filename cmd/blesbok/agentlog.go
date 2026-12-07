@@ -217,11 +217,7 @@ type agentLog struct {
 	admit    func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool
 	liveLink bool
 	link     string
-	// ownerPath names the claim's owner record beside the link. It carries the
-	// instance that took the claim, so a stale check can read that instance's
-	// liveness instead of whichever instance wrote last.
-	ownerPath string
-	liveRoot  string
+	liveRoot string
 	// started says the cadence goroutine is running, so Stop knows whether there
 	// is a goroutine to drain before it publishes the stop row.
 	started bool
@@ -272,7 +268,6 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		startedAt:   time.Now(),
 		liveRoot:    filepath.Join(options.root, "_live"),
 		link:        filepath.Join(options.root, "_live", liveKey),
-		ownerPath:   filepath.Join(options.root, "_live", liveKey+".owner"),
 		stop:        make(chan struct{}),
 		sample:      make(chan struct{}, 1),
 		done:        make(chan struct{}),
@@ -331,6 +326,7 @@ func (l *agentLog) ready() error {
 		Step:              l.options.step,
 		Agent:             l.options.agent,
 		Instance:          l.options.instance,
+		LiveKey:           filepath.Base(l.link),
 		InstructionDigest: l.instruction,
 		EnvNames:          append([]string(nil), l.options.envNames...),
 		SassabyRoot:       l.root,
@@ -848,16 +844,6 @@ func (l *agentLog) run() {
 	}
 }
 
-// claimOwner is the record beside a live link that names the instance holding
-// it. The link names the SLOT, not the instance, so a stale check needs this to
-// read the right instance's liveness when observers share the leaf.
-type claimOwner struct {
-	Version  int    `json:"version"`
-	Instance string `json:"instance"`
-	Agent    string `json:"agent"`
-	LiveKey  string `json:"liveKey"`
-}
-
 // claim takes the live link, refusing only when another LIVE instance holds it.
 func (l *agentLog) claim() error {
 	if err := os.MkdirAll(l.liveRoot, 0700); err != nil {
@@ -879,19 +865,11 @@ func (l *agentLog) claim() error {
 			if err := os.Remove(l.link); err != nil {
 				return fmt.Errorf("%w: %v", ErrAgentLogClaim, err)
 			}
-			_ = os.Remove(l.ownerPath)
 		}
 	}
 	if err := os.Symlink(target, l.link); err != nil {
 		l.recordFailure()
 		return nil
-	}
-	if encoded, err := json.Marshal(claimOwner{Version: 1, Instance: l.options.instance, Agent: l.options.agent, LiveKey: filepath.Base(l.link)}); err == nil {
-		if err := os.WriteFile(l.ownerPath, encoded, 0600); err != nil {
-			l.recordFailure()
-		}
-	} else {
-		l.recordFailure()
 	}
 	l.mu.Lock()
 	l.liveLink = true
@@ -905,34 +883,79 @@ func (l *agentLog) claim() error {
 // so the liveness verdict read here is that instance's, not whichever instance
 // wrote the shared collection last.
 func (l *agentLog) staleClaim() bool {
-	current, err := os.Readlink(l.link)
+	target := l.linkTarget()
+	if target == "" {
+		return true
+	}
+	key := filepath.Base(l.link)
+	kind, instance := sessionClaim(target, key)
+	data, err := readTail(filepath.Join(target, "@liveness"))
 	if err != nil {
 		return true
 	}
-	target := current
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(l.link), current)
-	}
-	data, err := os.ReadFile(filepath.Join(target, "@liveness"))
-	if err != nil {
-		return true
-	}
-	owner := ""
-	if encoded, err := os.ReadFile(l.ownerPath); err == nil {
-		var record claimOwner
-		if json.Unmarshal(encoded, &record) == nil {
-			owner = record.Instance
-		}
-	}
-	if owner == "" {
-		// An older claim, or a claim whose owner record was lost. Fall back to the
-		// collection's last verdict; a claim that cannot name its owner must not
-		// be replaced while the leaf still looks live.
+	if kind == "" {
+		// An older claim, or a claim whose session row has scrolled out of the
+		// tail. Fall back to the collection's last verdict; a claim that cannot
+		// name its instance must not be replaced while the leaf still looks live.
 		verdict := lastVerdict(data)
 		return verdict != "working" && verdict != "stalled"
 	}
-	verdict := lastInstanceVerdict(data, owner)
+	if kind == "stop" {
+		return true
+	}
+	if instance == "" {
+		// A ready row that names no instance is not proof of death.
+		return false
+	}
+	verdict := lastInstanceVerdict(data, instance)
 	return verdict != "working" && verdict != "stalled"
+}
+
+// sessionClaim returns the newest session row written by the holder of one claim
+// key. The @session collection is shared by the worker and its observers, so the
+// row is selected by liveKey rather than by position.
+func sessionClaim(leaf, key string) (kind, instance string) {
+	data, err := readTail(filepath.Join(leaf, "@session"))
+	if err != nil {
+		return "", ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		var row struct {
+			Kind     string `json:"kind"`
+			LiveKey  string `json:"liveKey"`
+			Instance string `json:"instance"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(lines[index])), &row) != nil || row.LiveKey != key {
+			continue
+		}
+		return row.Kind, row.Instance
+	}
+	return "", ""
+}
+
+// readTail reads the bounded end of a collection. Claim checks run at startup,
+// and the newest rows they need are at the end of a collection that grows for
+// the life of the issue.
+func readTail(path string) ([]byte, error) {
+	const window = 64 << 10
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	start := info.Size() - window
+	if start < 0 {
+		start = 0
+	}
+	if _, err := file.Seek(start, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(file, window))
 }
 
 func (l *agentLog) linkTarget() string {
@@ -1001,6 +1024,8 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 		row := runstore.SessionStopRow{
 			RowHeader:   runstore.NewRowHeader(l.now()),
 			Kind:        "stop",
+			Instance:    l.options.instance,
+			LiveKey:     filepath.Base(l.link),
 			Reason:      reason,
 			ExitCode:    exitCode,
 			WallMs:      l.now().Sub(l.startedAt).Milliseconds(),
@@ -1015,14 +1040,6 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 		if l.linkTarget() == l.leaf {
 			if err := os.Remove(l.link); err != nil {
 				l.recordFailure()
-			}
-			if encoded, err := os.ReadFile(l.ownerPath); err == nil {
-				var owner claimOwner
-				if json.Unmarshal(encoded, &owner) == nil && owner.Instance == l.options.instance {
-					if err := os.Remove(l.ownerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-						l.recordFailure()
-					}
-				}
 			}
 		}
 		l.mu.Lock()

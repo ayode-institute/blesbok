@@ -182,6 +182,9 @@ func TestAgentLogOnRealMount(t *testing.T) {
 	if verdict := string(mountedRow(t, filepath.Join(leaf, "@liveness[_last]"))["verdict"]); verdict != `"working"` {
 		t.Fatalf("@liveness[_last].verdict = %s", verdict)
 	}
+	if failures := log.Failures(); failures != 0 {
+		t.Fatalf("the mount lost %d agent-log writes", failures)
+	}
 	// ONE file per collection: four records files and nothing else in the leaf.
 	entries, err := os.ReadDir(leaf)
 	if err != nil {
