@@ -278,3 +278,49 @@ func TestLifecycleAdmissionSequenceOverflowRefusesBeforePersistence(t *testing.T
 		t.Fatal("overflow wrote raw history")
 	}
 }
+
+// A priced provider attempt completes through the real admission gate. The
+// schema encodes no float, so the charge is decimal text; before that rule the
+// completion was refused as an invalid record and the whole gateway was poisoned.
+func TestLifecycleAdmitsAPricedAttemptCompletion(t *testing.T) {
+	store, err := New(t.TempDir(), "reviewer", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.RecordLifecycle(lifecycleGatewayFixture()); err != nil {
+		t.Fatalf("gateway: %v", err)
+	}
+	unknown := func() records.CountValue {
+		return records.CountValue{State: "unknown", Reason: "not measured"}
+	}
+	usageUnknown := records.Usage{Input: unknown(), Cached: unknown(), Output: unknown(), Reasoning: unknown()}
+	known := func(n int64) records.CountValue {
+		return records.CountValue{State: "known", Value: &n}
+	}
+	correlation := records.Correlation{Version: 1, Mode: "unattributed", Reason: "test"}
+	call := records.Record{Kind: "model-call", RecordID: "call-1", Timestamp: "2026-01-01T00:00:01Z",
+		ModelCall: &records.ModelCall{GatewayID: "gateway", Correlation: correlation,
+			Lifecycle: records.Lifecycle{State: "active", Phase: "serving", StartedAt: "2026-01-01T00:00:01Z", UpdatedAt: "2026-01-01T00:00:01Z"},
+			Transport: records.Transport{Outcome: "pending"}, ProviderAttemptIDs: []string{}, Usage: usageUnknown}}
+	if err = store.RecordLifecycle(call); err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	attempt := func(stamp, state, phase, finished string, transport records.Transport, usage records.Usage, cost string) records.Record {
+		return records.Record{Kind: "provider-attempt", RecordID: "attempt-1", Timestamp: stamp,
+			ProviderAttempt: &records.ProviderAttempt{GatewayID: "gateway", ModelCallID: "call-1", Correlation: correlation, Ordinal: 1,
+				Provider: records.Known("vercel"), Model: records.Known("model"),
+				Lifecycle: records.Lifecycle{State: state, Phase: phase, StartedAt: "2026-01-01T00:00:02Z", UpdatedAt: stamp, FinishedAt: finished},
+				Transport: transport, Usage: usage, CostUSD: cost}}
+	}
+	if err = store.RecordLifecycle(attempt("2026-01-01T00:00:02Z", "active", "serving", "", records.Transport{Outcome: "pending"}, usageUnknown, "")); err != nil {
+		t.Fatalf("attempt start: %v", err)
+	}
+	cost := attempt("2026-01-01T00:00:03Z", "completed", "finished", "2026-01-01T00:00:03Z",
+		records.Transport{Outcome: "success"},
+		records.Usage{Input: known(1200), Cached: known(1000), Output: known(30), Reasoning: unknown()},
+		"0.001234567")
+	if err = store.RecordLifecycle(cost); err != nil {
+		t.Fatalf("priced completion refused: %v", err)
+	}
+}
