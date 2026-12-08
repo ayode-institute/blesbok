@@ -23,6 +23,35 @@ func lifecycleGatewayFixture() records.Record {
 	stamp := "2026-01-01T00:00:00Z"
 	return records.Record{Kind: "gateway", RecordID: "gateway", Timestamp: stamp, Gateway: &records.Gateway{InstanceID: "instance", Host: "host", Role: records.Known("reviewer"), RuntimeRevision: records.Unknown("test fixture"), RawRun: records.Reference{Version: 1, Host: "host", Path: "/synthetic/raw/manifest.json", Length: 1, SHA256: strings.Repeat("a", 64), MediaType: "application/json", ArtifactVersion: "blesbok-run-v1"}, Lifecycle: records.Lifecycle{State: "active", Phase: "serving", StartedAt: stamp, UpdatedAt: stamp}}}
 }
+
+// A journal-only store (no projector) is the storage-v2 shape: the raw journal
+// is authoritative, no collection body is built, and typed lifecycle admission
+// still succeeds and still updates the derived admission index.
+func TestJournalOnlyStoreAdmitsLifecycle(t *testing.T) {
+	s, err := New(t.TempDir(), "reviewer", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.RecordLifecycle(lifecycleGatewayFixture()); err != nil {
+		t.Fatalf("journal-only lifecycle refused: %v", err)
+	}
+	if len(s.projectionRecords) != 0 || s.projectionBytes != 0 {
+		t.Fatal("journal-only store built a projection body")
+	}
+	if e := s.ProjectionError(); e != nil {
+		t.Fatal(e)
+	}
+	stats := s.derivedIndex.Stats()
+	if stats.Entries != 1 || stats.Bytes == 0 {
+		t.Fatalf("typed entity not indexed: %+v", stats)
+	}
+	paths, _ := filepath.Glob(filepath.Join(s.Dir, "journal", "*.jsonl"))
+	if len(paths) != 1 {
+		t.Fatalf("journal segments = %d, want 1", len(paths))
+	}
+}
+
 func TestLifecycleCommitBeforeProjectionAndReplay(t *testing.T) {
 	var store *Store
 	projected := map[string][]byte{}

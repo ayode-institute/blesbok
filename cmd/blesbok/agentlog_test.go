@@ -9,10 +9,12 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,6 +169,10 @@ func TestAgentLogReadyRowDeclaresBothLocations(t *testing.T) {
 	// `covers` is the umbrella's covered-issue list, not the collection list.
 	if _, present := row["covers"]; present {
 		t.Fatalf("a single-issue ready row declared covers: %v", row["covers"])
+	}
+	// A launch that named no storage root keeps the legacy row exactly as it was.
+	if _, present := row["storage"]; present {
+		t.Fatalf("legacy ready row declared storage: %s", row["storage"])
 	}
 	if live := row["liveLink"]; string(live) != "true" {
 		t.Fatalf("ready liveLink = %s, want true", live)
@@ -862,4 +868,307 @@ func TestLivenessCarriesTheMessageSnapshot(t *testing.T) {
 	if parts > message.Bytes {
 		t.Fatalf("partsByType sums to %d, above the %d-byte messages array", parts, message.Bytes)
 	}
+}
+
+// storageV2Fixture is the same instance with the three storage-v2 flags set.
+// The leaf is the address; the storage root is a separate hierarchy, exactly as
+// the fleet passes it.
+func storageV2Fixture(t *testing.T) (agentLogOptions, *runstore.Store) {
+	t.Helper()
+	options, store := agentLogFixture(t)
+	root := t.TempDir()
+	issueDir := filepath.Join(root, "blesbok", "1")
+	options.storageRoot = root
+	options.stateDir = filepath.Join(issueDir, "state")
+	options.logDir = filepath.Join(issueDir, "logs", "20261208T000000Z-fixture", "telemetry")
+	return options, store
+}
+
+// Storage v2: @session stays in the leaf, while provider and summary rows go to
+// append-only telemetry JSONL and liveness replaces one state/liveness.json
+// object atomically. Nothing else may appear in the leaf, and no projection may
+// be written under the mount.
+func TestAgentLogStorageV2RoutesTelemetryAndWritesNoProjection(t *testing.T) {
+	options, store := storageV2Fixture(t)
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = log.ready(); err != nil {
+		t.Fatal(err)
+	}
+	rows := leafRows(t, log.leaf, "session")
+	if len(rows) != 1 {
+		t.Fatalf("session rows = %d, want the ready row alone", len(rows))
+	}
+	var storage runstore.StorageRef
+	if err = json.Unmarshal(rows[0]["storage"], &storage); err != nil {
+		t.Fatalf("ready row storage: %v", err)
+	}
+	issueDir := filepath.Join(options.storageRoot, "blesbok", "1")
+	runDir := filepath.Join(issueDir, "logs", "20261208T000000Z-fixture")
+	want := runstore.StorageRef{
+		Root: options.storageRoot, IssueDir: issueDir, RunDir: runDir, LogDir: runDir,
+		PlansDir:    filepath.Join(issueDir, "plans", "20261208T000000Z-fixture"),
+		EvidenceDir: filepath.Join(issueDir, "evidence", "20261208T000000Z-fixture"),
+		StateDir:    options.stateDir,
+	}
+	if storage != want {
+		t.Fatalf("storage = %+v, want %+v", storage, want)
+	}
+	// Exercise every routed collection.
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-storage", Ordinal: 1},
+		modelrouter.DeltaCounts{Content: 4})
+	log.flush()
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-storage", Provider: "vercel", Model: "m",
+		Route: "r", Terminal: "done", Outcome: "success"})
+	if err = log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	// The leaf carries @session ONLY: the other three are not Sassaby appends.
+	// An ordinary-directory fixture writes the `[_count]` selector literally,
+	// where a mount would serve the directory entry `@session`.
+	entries, err := os.ReadDir(log.leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leafNames []string
+	for _, entry := range entries {
+		leafNames = append(leafNames, entry.Name())
+	}
+	if len(leafNames) != 1 || !strings.HasPrefix(leafNames[0], "@session") {
+		t.Fatalf("leaf carries %v, want only the @session collection", leafNames)
+	}
+	// Telemetry is append-only JSONL under -log-dir, with the fixed reader names.
+	for _, telemetry := range []struct{ name, file string }{
+		{"provider", providerTelemetryName}, {"summary", summaryTelemetryName},
+	} {
+		data, readErr := os.ReadFile(filepath.Join(options.logDir, telemetry.file))
+		if readErr != nil {
+			t.Fatalf("%s telemetry: %v", telemetry.name, readErr)
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		if len(lines) == 0 || lines[0] == "" {
+			t.Fatalf("%s telemetry is empty", telemetry.name)
+		}
+		for _, line := range lines {
+			var row map[string]json.RawMessage
+			if json.Unmarshal([]byte(line), &row) != nil {
+				t.Fatalf("%s telemetry line is not JSON: %s", telemetry.name, line)
+			}
+			if _, present := row["srcSeq"]; !present {
+				t.Fatalf("%s telemetry row has no journal provenance: %s", telemetry.name, line)
+			}
+		}
+	}
+	// liveness.json is ONE complete JSON object, not a JSONL append, and lives
+	// in -state-dir rather than the log directory.
+	data, err := os.ReadFile(filepath.Join(options.stateDir, livenessSnapshotName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(options.logDir, livenessSnapshotName)); !os.IsNotExist(err) {
+		t.Fatalf("liveness.json was written to the log directory: %v", err)
+	}
+	if strings.Count(strings.TrimSpace(string(data)), "\n") != 0 {
+		t.Fatalf("liveness.json holds more than one object: %q", data)
+	}
+	var snapshot runstore.LivenessRow
+	if err = json.Unmarshal(data, &snapshot); err != nil {
+		t.Fatalf("liveness.json: %v", err)
+	}
+	if snapshot.Instance != options.instance || snapshot.State == "" || snapshot.Verdict == "" {
+		t.Fatalf("liveness snapshot = %+v", snapshot)
+	}
+	// No projection directory may appear anywhere under the mount, and the
+	// legacy run tree must not exist either.
+	err = filepath.Walk(log.root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() && info.Name() == "projection-v1" {
+			t.Fatalf("projection-v1 written under the mount: %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(log.root, store.Run)); !os.IsNotExist(err) {
+		t.Fatalf("run tree appeared under the mount: %v", err)
+	}
+	// The journal still holds every row, marked.
+	collections := map[string]bool{}
+	for _, row := range journalRows(t, store.Dir) {
+		if !row.Unprojected {
+			t.Fatalf("journal row %+v is not marked", row)
+		}
+		collections[row.Collection] = true
+	}
+	for _, collection := range []string{"session", "provider", "summary", "liveness"} {
+		if !collections[collection] {
+			t.Fatalf("journal is missing %s", collection)
+		}
+	}
+}
+
+// liveness.json is replaced atomically: a concurrent reader sees a complete
+// object or the previous one, never a torn write, and no temporary file remains.
+func TestLivenessSnapshotReplaceIsAtomic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "liveness.json")
+	padding := strings.Repeat("x", 8<<10)
+	payload := func(n int) []byte {
+		return []byte(fmt.Sprintf(`{"instance":"instance-%d","verdict":"working","padding":%q}`, n, padding))
+	}
+	if err := writeLivenessSnapshot(dir, payload(0)); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	readErr := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				select {
+				case readErr <- err:
+				default:
+				}
+				return
+			}
+			var object map[string]any
+			if err := json.Unmarshal(data, &object); err != nil {
+				select {
+				case readErr <- fmt.Errorf("torn liveness snapshot: %w", err):
+				default:
+				}
+				return
+			}
+			if object["instance"] == nil || object["verdict"] != "working" {
+				select {
+				case readErr <- fmt.Errorf("incomplete liveness snapshot: %s", data):
+				default:
+				}
+				return
+			}
+		}
+	}()
+	for n := 1; n <= 32; n++ {
+		if err := writeLivenessSnapshot(dir, payload(n)); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case err := <-readErr:
+		t.Fatal(err)
+	default:
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "liveness.json" {
+		var names []string
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("state directory holds %v, want only liveness.json", names)
+	}
+}
+
+// A storage root alone still declares a complete block: the run-scoped members
+// are derived from the leaf and this gateway's own run id, and state defaults to
+// <issue>/state.
+func TestAgentLogStorageBlockWithoutLogDirectory(t *testing.T) {
+	options, store := agentLogFixture(t)
+	options.storageRoot = t.TempDir()
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = log.ready(); err != nil {
+		t.Fatal(err)
+	}
+	var storage runstore.StorageRef
+	if err = json.Unmarshal(leafRows(t, log.leaf, "session")[0]["storage"], &storage); err != nil {
+		t.Fatal(err)
+	}
+	issueDir := filepath.Join(options.storageRoot, "blesbok", "1")
+	if storage.IssueDir != issueDir || storage.StateDir != filepath.Join(issueDir, "state") {
+		t.Fatalf("storage = %+v", storage)
+	}
+	if !strings.HasPrefix(storage.RunDir, filepath.Join(issueDir, "logs")+string(filepath.Separator)) {
+		t.Fatalf("runDir = %q is not under the issue logs", storage.RunDir)
+	}
+	name := filepath.Base(storage.RunDir)
+	if storage.PlansDir != filepath.Join(issueDir, "plans", name) ||
+		storage.EvidenceDir != filepath.Join(issueDir, "evidence", name) ||
+		storage.LogDir != storage.RunDir {
+		t.Fatalf("run-scoped members = %+v", storage)
+	}
+}
+
+// A journal-only store is the gateway's own shape; the same readiness row must
+// remain valid with no Sassaby projection machinery behind it.
+func TestAgentLogStorageV2OnJournalOnlyStore(t *testing.T) {
+	options, store := storageV2Fixture(t)
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = log.ready(); err != nil {
+		t.Fatal(err)
+	}
+	if err = log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(options.stateDir, "liveness.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A v2 claim decides staleness from state/liveness.json, so a second live
+// instance is still refused while the first is writing no @liveness collection.
+func TestAgentLogStorageV2ClaimReadsLivenessSnapshot(t *testing.T) {
+	options, store := storageV2Fixture(t)
+	first, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.procRoot = t.TempDir()
+	if err = os.Mkdir(filepath.Join(first.procRoot, "4242"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = first.ready(); err != nil {
+		t.Fatal(err)
+	}
+	if err = first.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	secondOptions, secondStore := agentLogFixtureFor(t, first)
+	if _, err = openAgentLog(secondStore, secondOptions); !errors.Is(err, ErrAgentLogClaim) {
+		t.Fatalf("a live v2 claim was taken: %v", err)
+	}
+	first.Stop("test", 0)
+	thirdOptions, thirdStore := agentLogFixtureFor(t, first)
+	third, err := openAgentLog(thirdStore, thirdOptions)
+	if err != nil {
+		t.Fatalf("a stopped v2 claim was not replaceable: %v", err)
+	}
+	third.Stop("test", 0)
 }

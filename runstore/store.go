@@ -568,25 +568,35 @@ func (s *Store) recordLocked(collection string, data []byte) error {
 		return err
 	}
 	event := entry.event
-	event.projected, err = projectionRow(event)
-	if err != nil {
-		return err
-	}
-	row, err := records.Decode(event.projected)
-	if err != nil {
-		return err
-	}
-	if s.projectedBytes > math.MaxInt64-int64(len(event.projected)+1) {
-		return records.ErrLimit
-	}
-	// Reserve derived identities before any raw mutation. Candidate state stays
-	// invisible until raw commitment and checked projection both succeed.
-	var update *records.Update
-	if s.projectionError == nil {
-		update, err = s.prepareIndex(row, event.projected)
+	// A journal-only run (no projector) derives no collection body. The one row
+	// that still needs its encoded record is a typed lifecycle row, because it
+	// updates the derived admission index; a capture row carries no fact and is
+	// left exactly as the journal wrote it.
+	needsRow := s.project != nil || collection == "lifecycle"
+	if needsRow {
+		event.projected, err = projectionRow(event)
 		if err != nil {
 			return err
 		}
+	}
+	// Reserve derived identities before any raw mutation. Candidate state stays
+	// invisible until the raw commit (and any checked projection) succeeds.
+	var row records.Record
+	var update *records.Update
+	if needsRow {
+		row, err = records.Decode(event.projected)
+		if err != nil {
+			return err
+		}
+		if s.projectionError == nil {
+			update, err = s.prepareIndex(row, event.projected)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if s.project != nil && s.projectedBytes > math.MaxInt64-int64(len(event.projected)+1) {
+		return records.ErrLimit
 	}
 	abort := func(cause error) error {
 		if update == nil {
@@ -602,34 +612,36 @@ func (s *Store) recordLocked(collection string, data []byte) error {
 		s.failed = abort(fmt.Errorf("durable journal failed: %w", err))
 		return s.failed
 	}
-	s.projectedBytes += int64(len(event.projected) + 1)
-	if !records.CollectionFits(len(s.projectionRecords), s.projectionBytes, len(event.projected)) {
-		s.projectionRecords = nil
-		s.projectionBytes = 0
-	}
-	if len(s.projectionRecords) == 0 {
-		s.projectionFirst = int64(event.Sequence)
-	}
-	s.projectionRecords = append(s.projectionRecords, Event{Sequence: event.Sequence, Collection: event.Collection, projected: event.projected})
-	s.projectionBytes += len(event.projected) + 1
-	if s.project != nil && s.projectionError == nil {
-		relative, pathErr := records.CollectionPath(s.projectionFirst)
-		if pathErr != nil {
-			err = pathErr
-		} else {
-			err = projectRecordsForCollection(s.project, filepath.Join(s.Run, filepath.Dir(relative)), s.projectionRecords, collection)
-			if err == nil && ownedTable(event.Collection) {
-				s.appendOwnedRow(event)
-			}
+	if s.project != nil {
+		s.projectedBytes += int64(len(event.projected) + 1)
+		if !records.CollectionFits(len(s.projectionRecords), s.projectionBytes, len(event.projected)) {
+			s.projectionRecords = nil
+			s.projectionBytes = 0
 		}
-		if err != nil {
-			s.projectionError = err
-			if cleanup := abort(nil); cleanup != nil {
-				return cleanup
+		if len(s.projectionRecords) == 0 {
+			s.projectionFirst = int64(event.Sequence)
+		}
+		s.projectionRecords = append(s.projectionRecords, Event{Sequence: event.Sequence, Collection: event.Collection, projected: event.projected})
+		s.projectionBytes += len(event.projected) + 1
+		if s.projectionError == nil {
+			relative, pathErr := records.CollectionPath(s.projectionFirst)
+			if pathErr != nil {
+				err = pathErr
+			} else {
+				err = projectRecordsForCollection(s.project, filepath.Join(s.Run, filepath.Dir(relative)), s.projectionRecords, collection)
+				if err == nil && ownedTable(event.Collection) {
+					s.appendOwnedRow(event)
+				}
 			}
-			// Raw diagnostics remain appendable. Lifecycle admission separately
-			// refuses this sticky publication gap, and derived state stays frozen.
-			return nil
+			if err != nil {
+				s.projectionError = err
+				if cleanup := abort(nil); cleanup != nil {
+					return cleanup
+				}
+				// Raw diagnostics remain appendable. Lifecycle admission separately
+				// refuses this sticky publication gap, and derived state stays frozen.
+				return nil
+			}
 		}
 	}
 	if update == nil {

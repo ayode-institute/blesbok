@@ -143,6 +143,7 @@ func TestAgentLogOnRealMount(t *testing.T) {
 	options.pid = os.Getpid()
 	options.root = mount
 	options.leaf = filepath.Join(mount, "orchestrator", "00", "00", "00", "01", "orchestrator-00000001")
+	options.issueRef = "ayode-institute/orchestrator#1"
 	log, err := openAgentLog(store, options)
 	if err != nil {
 		t.Fatal(err)

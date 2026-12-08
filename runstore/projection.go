@@ -139,11 +139,13 @@ func projectionRow(event Event) ([]byte, error) {
 }
 
 // RecordLifecycle commits a typed record this gateway owns into the raw journal
-// before projecting it. The envelope identities belong to this writer. Unlike
-// Record, an unacknowledged projection returns an error: callers must not admit
-// new inference on uncertain lifecycle publication. The journal stays available
-// to an explicit replay, and an uncertain write is never retried as a new event
-// on this handle.
+// before projecting it. The envelope identities belong to this writer. A run
+// opened without a projector (a journal-only run) needs no projection
+// acknowledgement: the raw journal is the authority and admission is derived
+// from it. When a projector IS configured, an unacknowledged projection returns
+// an error: callers must not admit new inference on uncertain lifecycle
+// publication. The journal stays available to an explicit replay, and an
+// uncertain write is never retried as a new event on this handle.
 func (s *Store) RecordLifecycle(record records.Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -152,9 +154,6 @@ func (s *Store) RecordLifecycle(record records.Record) error {
 	}
 	if s.lock == nil {
 		return errors.New("run is closed")
-	}
-	if s.project == nil {
-		return errors.New("lifecycle requires checked projection")
 	}
 	if s.projectionError != nil {
 		return fmt.Errorf("lifecycle projection requires replay: %w", s.projectionError)

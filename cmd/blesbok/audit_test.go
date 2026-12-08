@@ -808,7 +808,11 @@ func lifecycleTestMount(t *testing.T) string {
 	t.Fatal("owned lifecycle test mount did not become ready")
 	return ""
 }
-func TestDurableRunRefusesMissingLifecycleProjection(t *testing.T) {
+
+// Storage v2: the run no longer needs a Sassaby projection. An absent mount
+// must not refuse the launch, the journal remains the authority, and no
+// projection-v1 directory may appear beneath the mount.
+func TestDurableRunNeedsNoSassabyProjection(t *testing.T) {
 	cfg, e := modelrouter.LoadFile("../../agents.json")
 	if e != nil {
 		t.Fatal(e)
@@ -817,11 +821,70 @@ func TestDurableRunRefusesMissingLifecycleProjection(t *testing.T) {
 	root := durableTempDir(t)
 	ready := filepath.Join(root, "ready.json")
 	report := writeTestReport(t, cfg)
-	e = serveHTTP(context.Background(), serveOptions{config: cfg, listen: "127.0.0.1:0", readyFile: ready, reportPath: report, tokenEnv: defaultTokenEnv, instructions: "../../examples/instructions/manifest.json", stateRoot: root, sassabyRoot: filepath.Join(root, "absent-mount")})
-	if !errors.Is(e, modelrouter.ErrLifecyclePublication) {
-		t.Fatal("missing lifecycle publication acknowledged", e)
+	mount := filepath.Join(root, "absent-mount")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- serveHTTP(ctx, serveOptions{config: cfg, listen: "127.0.0.1:0", readyFile: ready,
+			reportPath: report, tokenEnv: defaultTokenEnv, instructions: "../../examples/instructions/manifest.json",
+			stateRoot: root, sassabyRoot: mount})
+	}()
+	var state map[string]any
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, readErr := os.ReadFile(ready); readErr == nil {
+			if readErr = json.Unmarshal(data, &state); readErr != nil {
+				t.Fatal(readErr)
+			}
+			break
+		}
+		select {
+		case serveErr := <-done:
+			t.Fatalf("run refused without a Sassaby projection: %v", serveErr)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if _, e = os.Stat(ready); !os.IsNotExist(e) {
-		t.Fatal("published ready despite lifecycle refusal", e)
+	if state == nil {
+		t.Fatal("no ready file")
+	}
+	cancel()
+	select {
+	case serveErr := <-done:
+		if serveErr != nil {
+			t.Fatal(serveErr)
+		}
+	case <-time.After(12 * time.Second):
+		t.Fatal("shutdown timeout")
+	}
+	if _, e = os.Stat(mount); e == nil {
+		t.Fatal("the gateway created the Sassaby mount it never needed")
+	}
+	lifecycle := false
+	err := filepath.Walk(filepath.Join(root, "raw"), func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() && info.Name() == "projection-v1" {
+			t.Fatalf("projection-v1 written to a journal-only run: %s", path)
+		}
+		if info.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if bytes.Contains(data, []byte(`"collection":"lifecycle"`)) {
+			lifecycle = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lifecycle {
+		t.Fatal("no typed lifecycle row in the raw journal")
 	}
 }
