@@ -115,6 +115,9 @@ type ProviderAttempt struct {
 	Lifecycle         Lifecycle   `json:"lifecycle"`
 	Transport         Transport   `json:"transport"`
 	Usage             Usage       `json:"usage"`
+	// CostUSD is the provider-reported charge for this attempt, when its usage
+	// frame carried one. Nil is unmeasured, never zero.
+	CostUSD *float64 `json:"costUSD,omitempty"`
 }
 
 // CaptureEvent is the projection's index row for one raw journal line: it names

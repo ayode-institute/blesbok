@@ -166,3 +166,28 @@ func TestLogLineOmitsUnmeasuredTokenCounts(t *testing.T) {
 		}
 	}
 }
+
+// The provider's own charge is part of the usage frame; it must survive into
+// the attempt's stats, with presence distinguished from a measured zero.
+func TestRecordStreamUsageRecordsProviderCost(t *testing.T) {
+	for _, testCase := range []struct {
+		name         string
+		usage        string
+		wantCost     float64
+		wantMeasured bool
+	}{
+		{"numeric", `{"prompt_tokens":100,"completion_tokens":50,"cost":0.00128732}`, 0.00128732, true},
+		{"string", `{"prompt_tokens":100,"completion_tokens":50,"cost":"0.0012"}`, 0.0012, true},
+		{"measured-zero", `{"prompt_tokens":100,"completion_tokens":50,"cost":0}`, 0, true},
+		{"absent", `{"prompt_tokens":100,"completion_tokens":50}`, 0, false},
+		{"negative", `{"prompt_tokens":100,"completion_tokens":50,"cost":-1}`, 0, false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var stats StreamStats
+			recordStreamUsage(&stats, []byte(`{"choices":[],"usage":`+testCase.usage+`}`))
+			if stats.CostUSDMeasured != testCase.wantMeasured || stats.CostUSD != testCase.wantCost {
+				t.Fatalf("cost = %v measured=%v, want %v/%v", stats.CostUSD, stats.CostUSDMeasured, testCase.wantCost, testCase.wantMeasured)
+			}
+		})
+	}
+}

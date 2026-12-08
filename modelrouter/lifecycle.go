@@ -304,6 +304,10 @@ func finishLifecycleAttempt(facts attemptFacts) {
 		setUsageCount(&a.Usage.Cached, facts.Stats.PromptTokensCachedReportedMeasured, facts.Stats.PromptTokensCachedReported)
 		setUsageCount(&a.Usage.Output, facts.Stats.CompletionTokensReportedMeasured, facts.Stats.CompletionTokensReported)
 		setUsageCount(&a.Usage.Reasoning, facts.Stats.ReasoningTokensReportedMeasured, facts.Stats.ReasoningTokensReported)
+		if facts.Stats.CostUSDMeasured {
+			cost := facts.Stats.CostUSD
+			a.CostUSD = &cost
+		}
 	}
 	if err := g.publish("provider-attempt", c.attemptID, nil, nil, a); err != nil {
 		c.failed = true

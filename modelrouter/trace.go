@@ -348,8 +348,12 @@ type ErrorRecord struct {
 	CompletionTokensReportedMeasured bool `json:"completion_tokens_reported_measured,omitempty"`
 	ReasoningTokensReported          int  `json:"reasoning_tokens_reported,omitempty"`
 	ReasoningTokensReportedMeasured  bool `json:"reasoning_tokens_reported_measured,omitempty"`
-	ContextWindowTokens              int  `json:"context_window_tokens,omitempty"`
-	ContextBudgetTokens              int  `json:"context_budget_tokens,omitempty"`
+	// CostUSD is the provider's own charge for the attempt, and
+	// CostUSDMeasured says whether a usage frame supplied it.
+	CostUSD             float64 `json:"cost_usd,omitempty"`
+	CostUSDMeasured     bool    `json:"cost_usd_measured,omitempty"`
+	ContextWindowTokens int     `json:"context_window_tokens,omitempty"`
+	ContextBudgetTokens int     `json:"context_budget_tokens,omitempty"`
 	// PromptBytesPerToken is the ASSUMED divisor behind PromptTokensEstimate
 	//: with prompt_bytes it makes the estimate
 	// recomputable from this row, so the guard's arithmetic is auditable without
@@ -664,6 +668,8 @@ func BuildErrorRecord(err error, requestID string, statusCode int, elapsed time.
 		record.CompletionTokensReportedMeasured = stats.CompletionTokensReportedMeasured
 		record.ReasoningTokensReported = stats.ReasoningTokensReported
 		record.ReasoningTokensReportedMeasured = stats.ReasoningTokensReportedMeasured
+		record.CostUSD = stats.CostUSD
+		record.CostUSDMeasured = stats.CostUSDMeasured
 	}
 	// Presence travels with the numbers: without it a zero from an attempt that
 	// never streamed reads the same as a measured empty stream.
@@ -877,6 +883,10 @@ type StreamStats struct {
 	CompletionTokensReportedMeasured bool
 	ReasoningTokensReported          int
 	ReasoningTokensReportedMeasured  bool
+	// CostUSD is the provider's own charge for the attempt when its usage frame
+	// reported one. CostUSDMeasured distinguishes a measured zero from absent.
+	CostUSD         float64
+	CostUSDMeasured bool
 }
 
 // PayloadRange identifies exact bytes in a shared captured-body segment.
