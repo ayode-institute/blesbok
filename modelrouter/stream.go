@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"math/rand"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -880,7 +881,11 @@ type usageFrame struct {
 	OutputTokens             *int `json:"output_tokens"`
 	CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
-	PromptTokensDetails      *struct {
+	// Cost is the provider's own charge for the attempt, in USD, when its usage
+	// frame reports one. OpenRouter and the Vercel AI Gateway both put it at the
+	// top of `usage`; a provider that omits it leaves the cost unmeasured.
+	Cost                *float64 `json:"cost"`
+	PromptTokensDetails *struct {
 		CachedTokens *int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokensDetails *struct {
@@ -906,6 +911,26 @@ func usageIntField(fields map[string]json.RawMessage, name string) *int {
 		return nil
 	}
 	return &value
+}
+
+// usageFloatField decodes one numeric member of a usage object, accepting the
+// string spelling some gateways use for money. Anything else is "not supplied".
+func usageFloatField(fields map[string]json.RawMessage, name string) *float64 {
+	raw, present := fields[name]
+	if !present {
+		return nil
+	}
+	var value float64
+	if json.Unmarshal(raw, &value) == nil {
+		return &value
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil {
+			return &parsed
+		}
+	}
+	return nil
 }
 
 // usageObjectField decodes one object-valued member, so the nested shapes can be
@@ -944,6 +969,7 @@ func (u *usageFrame) UnmarshalJSON(data []byte) error {
 	u.OutputTokens = usageIntField(fields, "output_tokens")
 	u.CacheReadInputTokens = usageIntField(fields, "cache_read_input_tokens")
 	u.CacheCreationInputTokens = usageIntField(fields, "cache_creation_input_tokens")
+	u.Cost = usageFloatField(fields, "cost")
 	if details := usageObjectField(fields, "prompt_tokens_details"); details != nil {
 		u.PromptTokensDetails = &struct {
 			CachedTokens *int `json:"cached_tokens"`
@@ -1027,6 +1053,10 @@ func recordStreamUsage(stats *StreamStats, payload []byte) {
 	if n := chunk.Usage.PromptTokens; n != nil && *n >= 0 {
 		stats.PromptTokensReported = *n
 		stats.PromptTokensReportedMeasured = true
+	}
+	if cost := chunk.Usage.Cost; cost != nil && *cost >= 0 {
+		stats.CostUSD = *cost
+		stats.CostUSDMeasured = true
 	}
 	if n := chunk.Usage.cachedPromptTokens(); n != nil && *n >= 0 {
 		stats.PromptTokensCachedReported = *n
