@@ -323,7 +323,7 @@ other direction, by the pre-existing suites, which pass unchanged at both heads
 | `TestAgentLogWriteFailureIsCountedNotFatal` | a lost write increments `logFailures` and never aborts the call |
 | `TestAgentLogOneIssueRule` | zero issues refused, two different issues refused, either input accepted alone |
 | `TestAgentLogWindowsSumToTheFinishRow` | `finish.chars` equals that request's own window sum, `cumulative` comes from the scope, the terminal is the provider's frame |
-| `TestAgentLogOnRealMount` (opt-in, `SASSABY_TEST_BINARY`) | append through `[_count]`, one file per collection, the watchdog's boundary selector, the relative `_live` link, and the digest read back through the mount |
+| `TestAgentLogOnRealMount` (opt-in, `SASSABY_TEST_BINARY`) | append through `[_count]`, one file per collection, the watchdog's boundary selector, the relative `_locks` claim, and the digest read back through the mount |
 
 ### Measured on a live mount (the plan's K3 capability question)
 
@@ -341,7 +341,7 @@ assertion later.
 | the directory entry the append creates | one file per collection, WITHOUT the selector suffix: `@provider`, `@liveness`, `@session`, `@summary` |
 | boundary selector the watchdog reads (`@liveness[_last].verdict`, `@provider[_last].kind`) | works |
 | positional reads (`@provider._last`, `@provider[N]`, `._count`) | works |
-| relative symlink create / read / remove inside the mount (the `_live` claim) | works |
+| relative symlink create / read / remove inside the mount (the `_locks` claim) | works |
 | `srcDigest` read back through the mount | equals `sha256` of the journal entry's `data` member |
 
 Two things this measurement CHANGED in the implementation, both found only by
@@ -398,8 +398,8 @@ installed binaries were left untouched.
    immediately before its finish row. The plan does not fix an ordering within an
    attempt, and the fields an attempt row carries (`route`, `model`, `profile`,
    `effort`, reported prompt tokens) are only all known then.
-4. **The `_live` claim lives at `<root>/_live/<project>-<8 digits>`**, a relative
-   symlink to the leaf. The design named the claim but not its directory; the
+4. **The agent log's `_locks` claim lives at `<root>/_locks/<project>-<8 digits>`**,
+   a relative symlink to the leaf. The board's `_live` link is the run writer's. The design named the claim but not its directory; the
    claim must be reachable without knowing the leaf, so it is one directory shared
    by every instance under the mount.
 5. **`-agent-session` is REMOVED.** D11's closed row schema has no member for a
