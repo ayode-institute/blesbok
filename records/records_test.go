@@ -20,6 +20,8 @@ import (
 
 const testStamp = "2026-01-01T00:00:00Z"
 
+func countOf(n int64) *int64 { return &n }
+
 func testReference() Reference {
 	return Reference{Version: 1, Host: strings.Repeat("a", 64), Path: "/synthetic/raw/journal/s0000000000000.jsonl",
 		Length: 42, SHA256: strings.Repeat("b", 64), MediaType: "application/json", ArtifactVersion: "blesbok-journal-v1"}
@@ -487,7 +489,7 @@ func mustRecord(t *testing.T, r Record) Record {
 // The provider cost arrives on the finish update, so it is mutable evidence,
 // not part of the attempt's immutable identity.
 func TestProviderCostIsMutableIdentity(t *testing.T) {
-	attempt := func(cost *float64) Record {
+	attempt := func(cost string) Record {
 		return Record{SchemaVersion: SchemaVersion, Kind: string(KindProviderAttempt), RecordID: "attempt-1",
 			StreamID: "stream-1", Sequence: 1, Timestamp: "2026-12-08T00:00:00Z",
 			ProviderAttempt: &ProviderAttempt{GatewayID: "gateway-1", ModelCallID: "call-1",
@@ -497,16 +499,49 @@ func TestProviderCostIsMutableIdentity(t *testing.T) {
 				Transport: Transport{Outcome: "pending"}, Usage: Usage{},
 				CostUSD: cost}}
 	}
-	zero := 0.0
-	first, err := immutableDigest(attempt(nil))
+	first, err := immutableDigest(attempt(""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := immutableDigest(attempt(&zero))
+	second, err := immutableDigest(attempt("0"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first != second {
 		t.Fatalf("a measured cost changed the immutable identity: %s -> %s", first, second)
+	}
+}
+
+// A provider charge has no integer representation, and this schema encodes no
+// float, so the cost is canonical decimal text. The completed attempt must
+// encode, decode and keep the provider's digits.
+func TestACompletedAttemptCarriesItsCostAsDecimalText(t *testing.T) {
+	record := Record{SchemaVersion: SchemaVersion, Kind: string(KindProviderAttempt), RecordID: "attempt-1",
+		EventID: "event-2", StreamID: "stream-1", Sequence: 2, Timestamp: "2026-12-08T00:00:01Z",
+		ProviderAttempt: &ProviderAttempt{GatewayID: "gateway-1", ModelCallID: "call-1",
+			Correlation: Correlation{Version: 1, Mode: "unattributed", Reason: "test"}, Ordinal: 1,
+			Provider: Known("vercel"), Model: Known("model"),
+			Lifecycle: Lifecycle{State: "completed", Phase: "finished", StartedAt: "2026-12-08T00:00:00Z",
+				UpdatedAt: "2026-12-08T00:00:01Z", FinishedAt: "2026-12-08T00:00:01Z"},
+			Transport: Transport{Outcome: "success"},
+			Usage: Usage{Input: CountValue{State: "known", Value: countOf(1200)}, Output: CountValue{State: "known", Value: countOf(30)},
+				Reasoning: CountValue{State: "unknown", Reason: "not reported"}, Cached: CountValue{State: "unknown", Reason: "not reported"}},
+			CostUSD: "0.001234567"}}
+	wire, err := Encode(record)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	decoded, err := Decode(wire)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if decoded.ProviderAttempt.CostUSD != "0.001234567" {
+		t.Fatalf("cost = %q", decoded.ProviderAttempt.CostUSD)
+	}
+	for _, bad := range []string{"-1", "1e-6", "01.5", ".5", "0."} {
+		record.ProviderAttempt.CostUSD = bad
+		if _, err := Encode(record); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("cost %q was admitted: %v", bad, err)
+		}
 	}
 }

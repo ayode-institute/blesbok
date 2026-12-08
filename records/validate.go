@@ -21,6 +21,7 @@ var (
 	shaPattern   = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	mediaPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$`)
 	timePattern  = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$`)
+	costPattern  = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]+)?$`)
 	eventPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
@@ -334,6 +335,9 @@ func (r Record) validateContent() error {
 			}
 		} else if !isID(p.PreviousAttemptID) || !reason(p.FallbackReason) {
 			return invalid("providerAttempt.fallback")
+		}
+		if p.CostUSD != "" && !costPattern.MatchString(p.CostUSD) {
+			return invalid("providerAttempt.cost")
 		}
 		if err := p.Transport.validate(); err != nil {
 			return err
