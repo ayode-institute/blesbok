@@ -116,8 +116,10 @@ type ProviderAttempt struct {
 	Transport         Transport   `json:"transport"`
 	Usage             Usage       `json:"usage"`
 	// CostUSD is the provider-reported charge for this attempt, when its usage
-	// frame carried one. Nil is unmeasured, never zero.
-	CostUSD *float64 `json:"costUSD,omitempty"`
+	// frame carried one, as a canonical non-negative decimal string ("0.001234").
+	// Empty is unmeasured, never zero. The schema stores no float: a charge is
+	// text here so its digits are the provider's, not a binary approximation.
+	CostUSD string `json:"costUSD,omitempty"`
 }
 
 // CaptureEvent is the projection's index row for one raw journal line: it names
