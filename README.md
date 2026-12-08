@@ -282,9 +282,14 @@ measurement. That is a gap in the router, not a property of the provider: a
 non-streaming completion carries its counts in the response body, which this path
 does not parse. Tracked in issue #8180.
 
-Each provider attempt is also written to a RUN-LEVEL `@modelrouter` table — one
-`<run>/@modelrouter` file, one JSONL row per attempt — so a field is addressable
-directly rather than only through a journal offset:
+Each provider attempt is also written to the raw journal as a `modelrouter`
+row. A legacy run's checked replay can publish those rows to a RUN-LEVEL
+`@modelrouter` table — one `<run>/@modelrouter` file, one JSONL row per attempt —
+so a field is addressable directly rather than only through a journal offset.
+**New gateway runs do not publish that table**: the journal is authoritative and
+the attempt record is read from it.
+
+Legacy replay's table has this shape:
 
 ```bash
 cat '@modelrouter[_last].deadlines.context_budget_fraction'
@@ -303,10 +308,11 @@ decode-on-verify a collection write performs. Selection follows JSONL file
 order; Sassaby appends a `{"_metadata":…}` trailer to every snapshot, and a
 selector read carries it after the value.
 
-The journal row and its `@events` capture-event are still written, so the raw
-capture and its digest chain are unchanged — the table is an additional,
-addressable view. Replay rebuilds it from the journal rows, and a checked
-destination repairs it if it differs. The raw provider bytes are never embedded:
+The journal row and its `@events` capture-event were written by builds that
+still projected. A new run keeps only the journal row; the raw capture and its
+digest chain are unchanged, and nothing is silently migrated. A legacy replay
+rebuilds the table from the journal rows, and a checked destination repairs it
+if it differs. The raw provider bytes are never embedded:
 they are captured per frame as content-addressed payloads and referenced, so the
 table cannot grow into the per-file byte bound.
 
@@ -365,10 +371,11 @@ field `router` now equals the configured role. Historical alphabetic router/run
 journals remain retained in their original locations; new replay refuses their
 unsupported format without moving or rewriting them.
 Use an updated Sassaby build supporting `[A-Za-z0-9_-]+` directory components.
-Blesbok explicitly creates parent directories through the validated Sassaby mount
-before writing each collection, including during replay. It does not rely on
-implicit directory creation. Directory-creation failures are reported as projection
-failures; the raw journal remains available for recovery.
+The agent-log append explicitly creates the leaf through the validated mount; it
+does not rely on implicit directory creation. A legacy replay creates the
+projection directories it was explicitly asked to write. Directory-creation
+failures are counted as publish failures, and the raw journal remains available
+for recovery.
 
 State defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/blesbok`.
 `--state-root` overrides `BLESBOK_STATE_ROOT`. The raw root must be an absolute,
@@ -409,82 +416,110 @@ must be separate from the mount. Do not edit its files while mounted.
 │           └── payload/
 │               └── psegments/
 │                   └── s<letters>.bin  append-only redacted payload segments
-├── sassaby/                          live FUSE mount: structured view
-│   └── <same-host>/<same-date>/
-│       └── <same-time>-<pid>-<role>/
-│           ├── @manifest             initialization identity event
-│           ├── @instructions         instruction snapshot event
-│           └── projection-v1/
-│               └── s<20-digit-first-sequence>/
-│                   ├── @events       compact external event references
-│                   ├── @requests     HTTP metadata and completion outcomes
-│                   ├── @payloads     references to raw payload inventory
-│                   ├── @streams      provider frame observations
-│                   ├── @progress     scoped semantic-progress counters
-│                   ├── @providers    routing and credential/cooldown decisions
-│                   └── @...          other collections present in this segment
+├── sassaby/                          live FUSE mount: agent-log leaf only
+│   ├── _live/                        relative symlink naming the live leaf
+│   └── <project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/
+│       └── @session                  ready/bound/stop identity rows
 └── sassabystore/                     Sassaby-managed physical backing files
-    └── <same-host>/<same-date>/<same-time>-<pid>-<role>/...       virtual @name is backed by @name.jsonl
+    └── ...                             virtual @name is backed by @name.jsonl
 ```
 
-`@` files have no extension in the mount. Only collections with events exist;
-additional collections include `@attempts`, `@calls`, `@credentials`, `@attribution`,
-`@errors`, and `@requestids`. Every row has `version`,
+**A new gateway run writes no per-run projection.** `<sassaby>/<host>/<date>/<time>-<pid>-<role>/`
+and its `projection-v1/` directory belong to builds before storage v2. Only an
+explicit replay of a legacy run publishes them; the gateway never does
+(`cmd/blesbok/audit.go` opens a journal-only store). The raw journal remains the
+evidence authority, and the optional agent log's `@session` collection is the
+only thing a new run appends to the mount.
+
+Storage v2 is named by three flags and lives outside the mount:
+
+```text
+<storage-root>/
+└── <project>/<issue>/
+    ├── logs/<run-id>/                raw journals, payloads, telemetry, console
+    │   └── telemetry/                provider.jsonl, summary.jsonl
+    ├── plans/<run-id>/
+    ├── evidence/<run-id>/
+    └── state/
+        ├── liveness.json             Blesbok's single atomic snapshot
+        ├── supervision.json          Klipspringer's single atomic snapshot
+        └── …                         ready/launch/config/opencode.db
+```
+
+`-storage-root` declares that hierarchy on the `@session` ready row; it does not
+by itself redirect a write. `-state-dir` selects the directory whose
+`liveness.json` Blesbok replaces atomically, and `-log-dir` selects the
+append-only telemetry directory. Each flag is independent: if one is absent,
+that stream keeps its legacy Sassaby append, so an old launch behaves exactly as
+before. `-storage-root` without the other two still publishes the layout but
+writes telemetry and liveness the legacy way.
+
+A **legacy projected run's** `@` files have no extension in the mount; additional
+collections include `@attempts`, `@calls`, `@credentials`, `@attribution`,
+`@errors`, and `@requestids`. Every legacy projected row has `version`,
 `router`, `run`, monotonically increasing `sequence`, UTC `time`, `collection`,
 and `data`. Sassaby adds its own metadata trailer when files are read. Sort by
 sequence, not directory listing order. Sequence order describes persistence;
-concurrent requests can interleave, and `req_id` correlates their records.
+concurrent requests can interleave, and `req_id` correlates their records. A new
+run writes only the agent log's `@session` collection.
 
 Raw event envelopes retain version 1 and remain the complete evidence authority.
-Projected rows use Blesbok's own `schemaVersion: 1` record schema (`records`):
-an envelope of `kind`, `recordId`, `eventId`, `streamId`, `sequence`, `timestamp`
-and a digest, with exactly one payload — `gateway`, `model-call`,
-`provider-attempt` or `capture-event`. The schema names no other producer and
-carries no other client's vocabulary; each producer owns the rows it emits.
-`captureEvent.artifact` identifies the absolute raw journal path, byte offset,
-length and SHA-256 of the exact JSONL record, including its newline. `records.Verifier`
-checks that bounded range against an explicitly granted raw root. Full event
-bodies and transcripts never appear in Sassaby. Validated correlation remains
-inline; unrelated payload fields cannot introduce a review relationship. External
-paths are reference strings, not symlinks outside the mount. Retain raw files at
-their recorded location.
+Legacy projected rows use Blesbok's own `schemaVersion: 1` record schema
+(`records`): an envelope of `kind`, `recordId`, `eventId`, `streamId`,
+`sequence`, `timestamp` and a digest, with exactly one payload — `gateway`,
+`model-call`, `provider-attempt` or `capture-event`. The schema names no other
+producer and carries no other client's vocabulary; each producer owns the rows it
+emits. `captureEvent.artifact` identifies the absolute raw journal path, byte
+offset, length and SHA-256 of the exact JSONL record, including its newline.
+`records.Verifier` checks that bounded range against an explicitly granted raw
+root. Full event bodies and transcripts never appear in Sassaby. Validated
+correlation remains inline; unrelated payload fields cannot introduce a review
+relationship. External paths are reference strings, not symlinks outside the
+mount. Retain raw files at their recorded location.
 
-Each raw journal segment is bounded near 4 MiB and at most 64 events. Projection
-version 1 packs independently into `projection-v1/s<20-digit-first-sequence>/`:
-at most 64 rows and 4 MiB minus 256 bytes, including every line feed. The reserve
-holds the checked Sassaby metadata trailer. Live projection replaces only the
-aggregate and changed collection. Global sequence numbers never reset.
+Each raw journal segment is bounded near 4 MiB and at most 64 events. A legacy
+projection version 1 packs independently into
+`projection-v1/s<20-digit-first-sequence>/`: at most 64 rows and 4 MiB minus 256
+bytes, including every line feed. The reserve holds the checked Sassaby metadata
+trailer. Legacy live projection replaced only the aggregate and changed
+collection; new runs write no projection at all. Global sequence numbers never
+reset.
 
 Admission uses a private, disposable on-disk entity index instead of a lifetime
 in-memory map: the log holds one compact fact per gateway, call and attempt, and
 only its offsets are resident, so memory does not scale with the rows a run
 wrote. The index has hard bounds (`records.IndexMaxEntries`, `records.IndexMaxBytes`)
 and returns a capacity error rather than growing past them. Candidate state is
-reserved before raw commitment and adopted only after projection succeeds.
-Actual storage failure remains an error. A projection outage poisons typed
+reserved before raw commitment and adopted only after the journal commit — and,
+when a projector is configured, its checked projection — succeeds. Actual storage
+failure remains an error. In a projected run, a projection outage poisons typed
 admission while raw diagnostics remain appendable with a visible projection
-error; those unprojected rows never advance the derived accepted state.
+error; those unprojected rows never advance the derived accepted state. A
+journal-only run (the storage-v2 gateway) has no projection outage to poison
+admission.
 
-`Replay` requires a destination with complete inventory, checked reads and checked
-writes. It walks the journal twice: the first pass validates every row, every
-lifecycle transition and every relationship and learns exactly which projections
-must exist; the destination is then compared in full before the second pass
-repairs missing collections. Nothing is written until the whole history and the
-whole destination agree. Conflicting or extra projections refuse before any
-repair. Repeated replay is idempotent.
+`Replay` is a **legacy** recovery tool. It requires a destination with complete
+inventory, checked reads and checked writes. It walks the journal twice: the
+first pass validates every row, every lifecycle transition and every relationship
+and learns exactly which projections must exist; the destination is then
+compared in full before the second pass repairs missing collections. Nothing is
+written until the whole history and the whole destination agree. Conflicting or
+extra projections refuse before any repair. Repeated replay is idempotent. New
+gateway runs never invoke it, and no new run creates a projection.
 
-An owned table is DERIVED: replay republishes it from the journal rows and repairs
-a table that differs. The exemption that lets it differ without tripping the
-conflict check is scoped to tables this journal can actually derive, so an owned
-table whose collection never appears in the journal is an extra projection and is
-refused before any repair, exactly like any other. `ReplayToUnverifiedSink` is a separate
-write-only export: success validates raw input, not destination recovery.
-The CLI always uses verified replay against the mounted Sassaby namespace.
-Raw records larger than 2 MiB use `large_record` payload references. Each checked
-compact record is encoded once after raw commitment and retained only for its
-bounded live segment. Replay reconstructs and validates every record before
-writing any collection. Scratch indexes have no recovery authority and are rebuilt
-from raw evidence; no historical projection migration is performed.
+In a legacy replay, an owned table is DERIVED: replay republishes it from the
+journal rows and repairs a table that differs. The exemption that lets it differ
+without tripping the conflict check is scoped to tables this journal can actually
+derive, so an owned table whose collection never appears in the journal is an
+extra projection and is refused before any repair, exactly like any other.
+`ReplayToUnverifiedSink` is a separate write-only export: success validates raw
+input, not destination recovery. The CLI always uses verified replay against the
+mounted Sassaby namespace. Raw records larger than 2 MiB use `large_record`
+payload references. Each checked compact record is encoded once after raw
+commitment and retained only for its bounded live segment. Replay reconstructs
+and validates every record before writing any collection. Scratch indexes have no
+recovery authority and are rebuilt from raw evidence; no historical projection
+migration is performed.
 
 Version 2 payload descriptors have ordered `ranges` containing `file`, `offset`,
 `bytes` and SHA-256 of each exact range. `files` repeats the ordered path list for
@@ -499,11 +534,13 @@ as committed evidence. A damaged committed journal tail fails replay explicitly.
 New gateway `PayloadRef` values carry version 2 and the complete `ranges`, with no
 misleading legacy `file` pointing to a whole shared segment.
 
-New runs declare `projectionVersion: 1` in `projection-format.json`. Replay
+Every raw run records `projectionVersion: 1` in `projection-format.json`, so a
+legacy capture says which projection format it was written under. Legacy replay
 requires that exact marker and refuses a capture in any other format before
-writing projections. It neither migrates nor deletes old captures. Existing raw
-payload readers retain their whole-file descriptor interpretation; new writes
-use ranged descriptors. No base64 payload mirror is created.
+writing projections. A new gateway run writes the marker but never a projection.
+Replay neither migrates nor deletes old captures. Existing raw payload readers
+retain their whole-file descriptor interpretation; new writes use ranged
+descriptors. No base64 payload mirror is created.
 There is no payload logging truncation limit in the CLI durable recorder. The
 optional library's legacy file recorder retains its own existing limits unless
 an application supplies durable sinks.
@@ -577,15 +614,20 @@ once and reported, and the same lines can be delivered again later. Omitting
 
 ### Agent log
 
-An instance that is TOLD which leaf it owns publishes a per-agent log into that
-leaf of the Sassaby mount:
+An instance that is TOLD which leaf it owns publishes a per-agent log. In
+storage v2 only its `@session` identity stays in that leaf of the Sassaby mount;
+liveness and provider/summary telemetry go to the explicit state and log
+directories. A launch that names neither keeps the legacy four-collection leaf.
 
 ```sh
 ./bin/blesbok -config agents.json -instructions manifest.json ... \
   -agent-leaf /mnt/sassaby/orchestrator/00/00/00/01/orchestrator-00001491 \
   -agent-issue-ref ayode-institute/orchestrator#1491 \
   -agent-issue 1491 -agent-instance instance-7 -agent-role agent-reviewer \
-  -agent-pid 4242 -agent-step implemented
+  -agent-pid 4242 -agent-step implemented \
+  -storage-root "$HOME/eland" \
+  -state-dir "$HOME/eland/orchestrator/1491/state" \
+  -log-dir "$HOME/eland/orchestrator/1491/logs/<run-id>/telemetry"
 ```
 
 Nothing is derived. The leaf, the canonical issue, the instance and the pid are
@@ -621,41 +663,80 @@ kind `bound` carrying it; the same kind states the native session id when the
 first provider request names it and the resolved model when the first attempt
 reports it. Each bound row restates every fact known at that instant, so the
 newest one is the complete deferred identity. The recorded identity,
-not bare `/proc` existence, is what `@liveness` later uses for `alive`/`dead`, so
-a reused pid cannot be read as the same agent.
+not bare `/proc` existence, is what the liveness snapshot later uses for
+`alive`/`dead`, so a reused pid cannot be read as the same agent.
 
 An observer — a supervisor judging a step while the worker that produced the
 answer is still live — passes `-agent-observer`. It claims a slot scoped to its
 own instance, so it publishes beside the worker on the same leaf instead of
-replacing it or being refused by it. Every `@liveness` row names its instance,
-agent and step, and a reader selects its own instance rather than whatever row
-the shared collection wrote last.
+replacing it or being refused by it. Every liveness row and snapshot names its
+instance, agent and step, and a reader selects its own instance rather than
+whatever row the shared destination wrote last.
 
-Four collections are published, each **one Sassaby file appended through the
-mount's own `[_count]` selector** — never a directory of record segments, never a
-read-modify-write fallback:
+Storage v2 keeps **`@session` in Sassaby** and moves the other streams to the
+issue tree. Pass all three flags:
 
-| Collection | Rows |
+```sh
+./bin/blesbok ... \
+  -storage-root "$HOME/eland" \
+  -state-dir "$HOME/eland/<project>/<issue>/state" \
+  -log-dir "$HOME/eland/<project>/<issue>/logs/<run-id>/telemetry"
+```
+
+| Destination | Rows |
 |---|---|
-| `@provider` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
-| `@liveness` | state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes |
-| `@session` | `ready` (leaf, `readyFile`, `sassabyRoot`, `collections`, `liveLink`, instruction digest, environment variable NAMES, and the pid when the launch supplied it), `bound` (the deferred pid, the native session id and the resolved model, as each becomes known), and `stop` (reason, exit code, wall time, lost writes, and the killed-tree count when the launcher reports it) |
-| `@summary` | the live totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, and cumulative tokens when reported |
+| `<leaf>/@session` (Sassaby) | `ready` (leaf, `readyFile`, `sassabyRoot`, `collections`, `storage`, `liveLink`, instruction digest, environment variable NAMES, and the pid when the launch supplied it), `bound` (the deferred pid, the native session id and the resolved model, as each becomes known), and `stop` (reason, exit code, wall time, lost writes, and the killed-tree count when the launcher reports it) |
+| `<state-dir>/liveness.json` | ONE JSON object: state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes |
+| `<log-dir>/provider.jsonl` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
+| `<log-dir>/summary.jsonl` | the live totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, and cumulative tokens when reported |
+
+`liveness.json` is replaced atomically: a temporary sibling is fsynced and
+renamed over the target, so a reader sees a complete previous or next snapshot
+and never a torn write. The JSONL files are append-only and each row is one
+complete line, carrying `srcSeq` and `srcDigest` like a leaf row, so every
+telemetry line still cites the journal entry it came from.
+
+The ready row's `storage` block is present only when `-storage-root` is given:
+
+```json
+"storage": {
+  "root": "/home/user/eland",
+  "issueDir": "/home/user/eland/<project>/<issue>",
+  "runDir": "/home/user/eland/<project>/<issue>/logs/<run-id>",
+  "logDir": "/home/user/eland/<project>/<issue>/logs/<run-id>",
+  "plansDir": "/home/user/eland/<project>/<issue>/plans/<run-id>",
+  "evidenceDir": "/home/user/eland/<project>/<issue>/evidence/<run-id>",
+  "stateDir": "/home/user/eland/<project>/<issue>/state"
+}
+```
+
+The fields are derived from the leaf's project and issue and the storage root;
+the run id comes from the `-log-dir` the launcher named. `logDir` is the run's
+log root, which is the contract's `runDir`; Blesbok's own telemetry goes in its
+`telemetry/` child. Without `-storage-root` the member is omitted, exactly as a
+legacy ready row was written.
+
+**Each flag is independent.** If `-state-dir` is absent, liveness rows keep their
+legacy `@liveness` append; if `-log-dir` is absent, provider and summary rows keep
+their legacy `@provider`/`@summary` appends. Old launches therefore write exactly
+what they wrote before. Supplying the flags stops those appends: in v2 the leaf
+carries only `@session`, and no `projection-v1` directory is created.
 
 Every row opens with the same header: `v`, `ts` (RFC 3339 UTC), the canonical
 `issue`, the writer's `run` and `host`, and the instance's `step`, `instance` and
-`agent`. The ready row's `collections` names the four files this writer covers;
-`covers` is different — it is an umbrella's covered-issue list, supplied by the
-launcher, and a single-issue instance omits it. The gateway does not own the
-agent's process tree, so `treeKilled` is omitted from `stop` unless the launcher
-reports the count; the closing `@supervision` row states the teardown. `run` and `host` name the writing run, not a second copy of the instance.
-The leaf row adds `srcSeq` and `srcDigest`: the SHA-256 of the journal entry's
-`data` bytes exactly as committed.
-The invariant is therefore checkable from durable bytes alone — the leaf row cites
-the digest of the journal row it projects, and the journal row is the source of
-truth.
+`agent`. The ready row's `collections` names the four agent-log collections this
+writer JOURNALS; it is not a claim that all four are appended to the leaf (in v2
+only `@session` is). `covers` is different — it is an umbrella's covered-issue
+list, supplied by the launcher, and a single-issue instance omits it. The gateway
+does not own the agent's process tree, so `treeKilled` is omitted from `stop`
+unless the launcher reports the count; Klipspringer's closing `@supervision`
+snapshot states the teardown. `run` and `host` name the writing run, not a second
+copy of the instance. Leaf and telemetry rows add `srcSeq` and `srcDigest`: the
+SHA-256 of the journal entry's `data` bytes exactly as committed. `liveness.json`
+is the single-object schema above and carries no provenance; its journal row is
+the source of truth.
 
-`@liveness` states are `starting`, `thinking`, `tool_input`, `tool_run`, `idle`
+Liveness states are `starting`, `thinking`, `tool_input`, `tool_run`, `idle`
 and `stopping`; verdicts are `working`, `stalled` and `dead`. `sessionId` and
 `model` are observed: the gateway records the session id from the caller's
 session header and the resolved route from the first provider attempt, and omits
@@ -672,14 +753,19 @@ zero-filled, and the verdict never depends on it. The idle timeout is
 The claim `<root>/_live/<project>-<8 digits>` is one relative symlink naming the
 leaf currently serving that issue. A claim whose target is still working refuses a
 launch — the only agent-log failure that does — while a stopped or dead claim is
-replaced. Every other publish failure is counted: it appears as `logFailures` in
-the next `@liveness` row and in the `@stop` row, and it never aborts a model call.
+replaced. In v2 the claim reads `state/liveness.json` through the ready row's
+`storage.stateDir`; a snapshot naming a different instance is not evidence of
+death, and a missing snapshot leaves a started claim live. A legacy claim reads
+the leaf's `@liveness`. Every other publish failure is counted: it appears as
+`logFailures` in the next liveness snapshot (or legacy row) and in the stop row,
+and it never aborts a model call.
 
-A row is journaled marked (`"unprojected": true`) before it is appended, so the
+A row is journaled marked (`"unprojected": true`) before it is published, so the
 raw capture stays complete while no run-tree collection is derived from it, live
 or at replay. Replay refuses a marked row that lost its marker rather than
 projecting it, and the four collections above are reserved for the agent log:
-`Record` refuses them and `RecordRaw` refuses every other name.
+`Record` refuses them and `RecordRaw` refuses every other name. The
+`@interventions` collection is not Blesbok's: Eland owns it.
 
 ### Permanent process identity
 
@@ -693,9 +779,11 @@ Every run's raw `manifest.json` and referenced initialization event include:
 
 These fields are captured at initialization for every run, including runs without
 issue attribution. Startup fails if the process identity cannot be read. They
-remain in the raw journal after shutdown. The shared `@manifest` record retains
-a verified reference across replay. Read `@manifest[0]["captureEvent"].artifact`
-through the Sassaby mount, then verify and read that raw range to obtain them.
+remain in the raw journal after shutdown. Read the run's raw `manifest.json`
+directly; it is the authority. A legacy run's projected `@manifest` record, if it
+was written by an older build, retains a verified reference across replay:
+`@manifest[0]["captureEvent"].artifact` names the raw range to verify and read.
+New runs write no `@manifest` projection.
 
 To verify a process on the recorded host, compare its current boot ID, then read
 that PID's start ticks and require an exact match. PID alone is insufficient
@@ -783,9 +871,11 @@ Raw writes are synced before forwarding recorded requests/responses or
 acknowledging events. A raw persistence or redaction failure marks the run failed;
 further requests are refused and provider work is stopped at the next persistence
 boundary. Inspect stderr, correct the storage problem, and start a new run.
-Sassaby failures do not discard raw events: the raw journal remains authoritative.
-Projection failures are reported to stderr once per run. After stopping a run and
-restoring the mount, rebuild its structured projection:
+Sassaby or telemetry failures do not discard raw events: the raw journal remains
+authoritative. A failed agent-log publish is counted (`logFailures`) and never
+aborts a model call. A new run writes no Sassaby projection, so there is nothing
+to rebuild for it. To reconstruct a legacy run's old `projection-v1` view after
+stopping it and restoring the mount:
 
 ```sh
 blesbok replay --run-dir "$root/raw/<host-name>/<utc-date>/<utc-time>-<pid>-<agent-role-name>" \
@@ -793,16 +883,17 @@ blesbok replay --run-dir "$root/raw/<host-name>/<utc-date>/<utc-time>-<pid>-<age
 ```
 
 Payload evidence stays exclusively in raw storage. Version 2 `ranges` identify
-exact bytes in shared payload segments; the projection references the raw event
-containing that descriptor. Legacy `files`/`sassabyFiles` descriptors are still
-validated and readable through `ReadPayload`, but replay does not materialize
-payload bodies in Sassaby. Overlapping descriptors remain independently
-verifiable, including different ranges sharing the same segment filename.
+exact bytes in shared payload segments; a legacy projection references the raw
+event containing that descriptor. Legacy `files`/`sassabyFiles` descriptors are
+still validated and readable through `ReadPayload`, but replay does not
+materialize payload bodies in Sassaby. Overlapping descriptors remain
+independently verifiable, including different ranges sharing the same segment
+filename.
 
-Replay validates journal sequence and identity, refuses an active run, and replaces
-structured segment files deterministically; replaying twice does not duplicate
-rows. An incomplete or corrupt journal is an error, never silently skipped.
-Keep both raw evidence and the Sassaby backing store in your backup policy.
+Legacy replay validates journal sequence and identity, refuses an active run, and
+replaces structured segment files deterministically; replaying twice does not
+duplicate rows. An incomplete or corrupt journal is an error, never silently
+skipped. Keep raw evidence and the Sassaby backing store in your backup policy.
 
 Raw means protocol evidence before analytical transformation, **after redaction**.
 Gateway/provider credential values, sensitive HTTP headers, and recognized secret
@@ -815,8 +906,9 @@ Durability applies to data Blesbok observes and successfully syncs. It cannot
 recover upstream data never received, data lost in a crash before syncing, or
 external runtime actions never reported. Requests, non-streaming provider bodies,
 and individual SSE frames are buffered for complete redaction; unusually large
-inputs require corresponding memory. The durable capture and synchronous
-projection add I/O latency. SSE is forwarded frame by frame after persistence.
+inputs require corresponding memory. The durable capture and synchronous journal,
+telemetry and atomic snapshot writes add I/O latency. SSE is forwarded frame by
+frame after persistence.
 Reconstruction supports analysis of captured inputs/outputs and decisions; it
 cannot guarantee deterministic reproduction of a remote model's answer.
 
@@ -830,7 +922,7 @@ The importable packages are documented in full on pkg.go.dev:
 | Package | What it provides |
 |---|---|
 | [`modelrouter`](https://pkg.go.dev/github.com/ayode-institute/blesbok/modelrouter) | Routing, streaming guards, context/output budgets, cancellation, provider availability and cooldowns, credential resolution, catalog validation and diagnostics |
-| [`runstore`](https://pkg.go.dev/github.com/ayode-institute/blesbok/runstore) | The raw journal, redacted payload capture, checked replay and the structured projection |
+| [`runstore`](https://pkg.go.dev/github.com/ayode-institute/blesbok/runstore) | The raw journal, redacted payload capture, journal-only lifecycle admission, checked legacy replay and the optional structured projection |
 | [`durableroot`](https://pkg.go.dev/github.com/ayode-institute/blesbok/durableroot) | Persistent-path validation |
 
 Blesbok carries **no role set, and names no role of any client**. A role name is the
@@ -896,14 +988,17 @@ verdict. Observed provider input counts are retained on attempts; other typed
 counts and call-level aggregates remain explicitly unknown. Complete provider
 usage evidence remains in the referenced raw capture.
 
-The existing private raw journal commits typed records before their compact
-Sassaby projection. Startup or admission refuses uncertain lifecycle publication;
-a failure after provider work returns a lifecycle error without replaying that
-work. Raw evidence remains for explicit replay. New typed publications refuse
-for the lifetime of that process. Reconciliation requires releasing the run lock
-after exit and explicitly replaying the retained journal; it does not resume the
-old process. A gateway with unresolved calls cannot declare successful shutdown. Ordinary diagnostic capture keeps its existing visible
-projection-gap behavior.
+The private raw journal commits typed records before any configured projection.
+The storage-v2 gateway configures no projection, so the journal commit is the
+whole publication and lifecycle admission is derived from it. When a projector
+IS configured, startup or admission refuses uncertain lifecycle publication; a
+failure after provider work returns a lifecycle error without replaying that
+work. Raw evidence remains for explicit replay. New typed publications refuse for
+the lifetime of that process. Reconciliation requires releasing the run lock after
+exit and explicitly replaying the retained journal; it does not resume the old
+process. A gateway with unresolved calls cannot declare successful shutdown.
+Ordinary diagnostic capture keeps its existing visible projection-gap behavior
+only in a projected run.
 
 Before response commitment, a lifecycle publication failure returns HTTP 500
 with code `lifecycle_publication_incomplete`, the constant message
@@ -919,11 +1014,11 @@ failure identity. Stage is the entity kind plus lifecycle state. Cause uses
 or `unknown`; raw sink error text and paths are never copied. Existing provider
 failure details remain separate. A failed diagnostic write still increments the
 visible dropped-record counter; it cannot restore admission or change a failure
-into success. Projection capacity is governed by available storage and the bounded
-per-record, per-collection and per-attempt controls described above.
+into success. Legacy projection capacity is governed by available storage and the
+bounded per-record, per-collection and per-attempt controls described above.
 
-Replay validates every typed transition and its contiguous writer sequence before
-publishing any collection. Lifecycle metadata uses the shared schema and cannot
+Legacy replay validates every typed transition and its contiguous writer sequence
+before publishing any collection. Lifecycle metadata uses the shared schema and cannot
 be supplied through generic capture admission. Metadata requiring redaction is
 refused before persistence so opaque identifiers cannot silently change. The
 lifecycle writer validates each transition and its bounded dependency closure
@@ -933,7 +1028,8 @@ the same continuous writer sequence without an aggregate lifetime quota. Each
 model call still has at most 64 attempts, and per-record, reference, payload and
 response-stream bounds remain enforced. A publication or storage failure stays
 visible and cannot be cleared by replay on an existing failed handle. Admission
-adds synchronous journal/projection work.
+adds synchronous journal work, and adds projection work only when a projector is
+configured.
 
 Non-streaming HTTP calls remain active until client write and flush settle;
 short writes and flush failures cannot publish a successful model call. Direct
@@ -941,10 +1037,11 @@ library calls complete when their response is returned. Local context-budget
 refusals are recorded as refused attempts with no provider dispatch. Lifecycle
 timestamps never move backward within a gateway, even if the wall clock does.
 
-Set `SASSABY_TEST_BINARY` when running tests to exercise successful server startup
-on a disposable real mount. Missing-mount refusal is covered without FUSE.
+Set `SASSABY_TEST_BINARY` when running tests to exercise the agent log on a
+disposable real mount and to prove a new journal-only run leaves that mount
+untouched. Startup needs no mount when no agent log is configured.
 
-Projection references use the schema's opaque machine identity, while raw
+Legacy projection references use the schema's opaque machine identity, while raw
 run directories retain their existing hostname/date/run layout. The source
 machine ID is never persisted. New capture envelopes retain the opaque host ID
 so replay preserves the originating host instead of substituting the machine

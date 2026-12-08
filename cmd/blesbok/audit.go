@@ -93,11 +93,10 @@ type runAudit struct {
 	// request's headers (the native session id). It is nil when agent-log mode
 	// is off, so the audit path stays exactly as it was.
 	observeRequest func(http.Header, []byte)
-	// mount is the RESOLVED Sassaby mount root this run projects under. It is
-	// recorded once here so every later consumer (the agent log included) addresses
-	// the same tree the projections do, instead of resolving it a second time.
-	mount            string
-	projectionNotice sync.Once
+	// mount is the RESOLVED Sassaby mount root this run addresses for its agent
+	// log. The raw journal is the evidence authority; no per-run projection is
+	// written beneath this mount.
+	mount string
 }
 
 func openAudit(options serveOptions, token string) (*runAudit, error) {
@@ -137,7 +136,10 @@ func openAudit(options serveOptions, token string) (*runAudit, error) {
 	if _, ok := options.config.Agents[declared.Role]; !ok {
 		return nil, fmt.Errorf("instruction role %q is not configured in agents.json", declared.Role)
 	}
-	store, err := runstore.New(root, declared.Role, filter.clean, runstore.SassabyProjector(mount))
+	// The raw journal is authoritative: no per-run Sassaby projection is opened.
+	// A journal-only store still admits typed lifecycle records, and replay can
+	// derive any legacy view explicitly.
+	store, err := runstore.New(root, declared.Role, filter.clean, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -181,21 +183,12 @@ func openAudit(options serveOptions, token string) (*runAudit, error) {
 		return fail(err)
 	}
 	audit := &runAudit{store: store, filter: filter, token: token, role: instructions.Role, mount: mount}
-	audit.warnProjection()
 	return audit, nil
-}
-func (a *runAudit) warnProjection() {
-	if e := a.store.ProjectionError(); e != nil {
-		a.projectionNotice.Do(func() {
-			fmt.Fprintln(os.Stderr, "blesbok: Sassaby projection pending; replay this run after restoring the mount:", e)
-		})
-	}
 }
 func (a *runAudit) record(collection string, value any) {
 	if e := a.store.Record(collection, value); e != nil {
 		fmt.Fprintln(os.Stderr, "blesbok: persistence failure:", e)
 	}
-	a.warnProjection()
 }
 func (a *runAudit) payload(id, suffix string, data []byte) modelrouter.PayloadRef {
 	ref, e := a.store.Payload(data)

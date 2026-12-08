@@ -10,6 +10,63 @@ https://ayode.institute
 
 Validated on Linux/amd64 with Go 1.27.3 on 2026-11-26.
 
+## Storage v2 (current behavior)
+
+Validated on Linux/amd64 with Go 1.27.4 on 2026-12-08.
+
+- The gateway opens a journal-only run store: `cmd/blesbok/audit.go` no longer
+  installs `runstore.SassabyProjector`, and `runstore.RecordLifecycle` admits a
+  typed record with no projector. No `projection-v1/` directory is created by a
+  gateway run.
+- The agent log keeps `@session` in the leaf. With `-state-dir` it replaces
+  `state/liveness.json` atomically; with `-log-dir` it appends
+  `provider.jsonl` and `summary.jsonl`. Each flag is independent, and an absent
+  flag preserves that stream's legacy Sassaby append.
+- A `@session` ready row carries a `storage` block (root, issueDir, runDir,
+  logDir, plansDir, evidenceDir, stateDir) when `-storage-root` is supplied, and
+  omits it otherwise.
+- `@interventions` is untouched; Eland owns it.
+
+Regressions added here:
+
+| Fixture | Pins |
+|---|---|
+| `TestJournalOnlyStoreAdmitsLifecycle` | a nil projector commits lifecycle and updates the derived admission index with no projection body |
+| `TestDurableRunNeedsNoSassabyProjection` | startup succeeds with an absent mount, records a journal lifecycle row, and writes no `projection-v1` |
+| `TestAuditWritesNoProjectionToSassaby` (opt-in, `SASSABY_TEST_BINARY`) | a real mount is left untouched by a journal-only run |
+| `TestAgentLogStorageV2RoutesTelemetryAndWritesNoProjection` | only `@session` in the leaf; provider/summary JSONL; one `liveness.json` object; no projection under the mount |
+| `TestLivenessSnapshotReplaceIsAtomic` | a concurrent reader never observes a torn snapshot and no temporary file remains |
+| `TestAgentLogStorageBlockWithoutLogDirectory` | the storage block is derived from the leaf and root, with state defaulting to `<issue>/state` |
+| `TestAgentLogStorageV2ClaimReadsLivenessSnapshot` | a v2 claim is refused while live and replaceable after stop |
+
+Commands and results:
+
+| Command | Result |
+|---|---|
+| `gofmt -l .` | empty |
+| `go vet ./...` | exit 0 |
+| `make check` (`gofmt`, `go vet`, `go test ./...`) | pass |
+| `go test ./...` | all six packages pass |
+| `go test -race ./...` | all six packages pass |
+| real FUSE suites (`SASSABY_TEST_BINARY=<build> go test ./cmd/blesbok ./runstore`) | pass; the journal-only audit leaves the mount empty |
+
+Cross-repository assumptions:
+
+- `storage.logDir` is the run's log ROOT (`<issue>/logs/<run-id>`), matching the
+  shared contract example; Blesbok's telemetry is the `telemetry/` child named
+  by `-log-dir`. Readers that want the JSONL files join `telemetry/`.
+- The run id in the storage block comes from the launcher's
+  `-log-dir <issue>/logs/<run-id>/telemetry`. Without one, the block names this
+  gateway's own run leaf under `<issue>/logs/`, so every member remains
+  issue-scoped but is not the Hartebeest run.
+- The v2 liveness snapshot is ONE file per issue, shared by a worker and its
+  observers. A claim is only decided by a snapshot naming its own instance; a
+  snapshot naming another instance is not evidence of death.
+
+Historical sections below describe earlier deliveries and their measurements;
+where they say a gateway run publishes four Sassaby collections or a
+`projection-v1` tree, that is the legacy behavior storage v2 removes.
+
 ## Shared registry contract (#7817)
 
 New captures use the pinned Sassaby registry module's version-1 record codec.

@@ -673,26 +673,80 @@ type LivenessRow struct {
 	LogFailures    int64            `json:"logFailures"`
 }
 
+// StorageRef is the ready row's statement of where the run's evidence lives.
+// It is derived at launch from the configured storage root and the leaf's
+// project/issue; a launch that names no storage root omits it rather than
+// guessing a location. Paths are absolute because every reader addresses them
+// from another process.
+type StorageRef struct {
+	Root        string `json:"root"`
+	IssueDir    string `json:"issueDir"`
+	RunDir      string `json:"runDir"`
+	LogDir      string `json:"logDir"`
+	PlansDir    string `json:"plansDir"`
+	EvidenceDir string `json:"evidenceDir"`
+	StateDir    string `json:"stateDir"`
+}
+
+// Validate refuses an incomplete or relative storage block. The root contains
+// the issue directory, and every run-scoped directory is beneath it; a block
+// that points outside would send a reader to another issue's evidence.
+func (ref StorageRef) Validate() error {
+	fields := []struct {
+		name  string
+		value string
+	}{
+		{"root", ref.Root}, {"issueDir", ref.IssueDir}, {"runDir", ref.RunDir},
+		{"logDir", ref.LogDir}, {"plansDir", ref.PlansDir}, {"evidenceDir", ref.EvidenceDir},
+		{"stateDir", ref.StateDir},
+	}
+	for _, field := range fields {
+		if field.value == "" || !filepath.IsAbs(field.value) || filepath.Clean(field.value) != field.value {
+			return fmt.Errorf("%w: storage %s %q must be clean and absolute", ErrAgentLogRow, field.name, field.value)
+		}
+	}
+	inside := func(parent, child string) bool {
+		return child == parent || strings.HasPrefix(child, parent+string(filepath.Separator))
+	}
+	if !inside(ref.Root, ref.IssueDir) {
+		return fmt.Errorf("%w: storage issue directory %q is outside %q", ErrAgentLogRow, ref.IssueDir, ref.Root)
+	}
+	for _, child := range []struct{ name, value string }{
+		{"runDir", ref.RunDir}, {"logDir", ref.LogDir}, {"plansDir", ref.PlansDir},
+		{"evidenceDir", ref.EvidenceDir},
+	} {
+		if !inside(ref.IssueDir, child.value) {
+			return fmt.Errorf("%w: storage %s %q is outside %q", ErrAgentLogRow, child.name, child.value, ref.IssueDir)
+		}
+	}
+	// StateDir is the one member a launcher may place per step (for example a
+	// disposable state root); it is still required to be absolute and clean above.
+	return nil
+}
+
 // SessionReadyRow declares what this instance is and where it writes. Leaf and
-// SassabyRoot are the only path-shaped members any marked row may carry, and both
-// are validated at startup before this row can be built. The instance, agent,
-// step and canonical issue are in the header, which every row shares. PID is
-// present only when the launch knew it; a deferred launch states it in a later
-// bound row. Covers is the umbrella's covered issues, supplied by the launcher;
-// a single-issue instance states none.
+// SassabyRoot are the only path-shaped members a legacy marked row may carry,
+// and both are validated at startup before this row can be built. Storage is the
+// v2 alternative: an explicit pointer to the storage-root hierarchy, omitted
+// when the launch named no storage root. The instance, agent, step and canonical
+// issue are in the header, which every row shares. PID is present only when the
+// launch knew it; a deferred launch states it in a later bound row. Covers is
+// the umbrella's covered issues, supplied by the launcher; a single-issue
+// instance states none.
 type SessionReadyRow struct {
 	RowHeader
-	Kind              string   `json:"kind"`
-	PID               int      `json:"pid,omitempty"`
-	Leaf              string   `json:"leaf"`
-	ReadyFile         string   `json:"readyFile,omitempty"`
-	Collections       []string `json:"collections"`
-	Covers            []string `json:"covers,omitempty"`
-	LiveLink          bool     `json:"liveLink"`
-	LiveKey           string   `json:"liveKey,omitempty"`
-	InstructionDigest string   `json:"instructionDigest"`
-	EnvNames          []string `json:"envNames"`
-	SassabyRoot       string   `json:"sassabyRoot"`
+	Kind              string      `json:"kind"`
+	PID               int         `json:"pid,omitempty"`
+	Leaf              string      `json:"leaf"`
+	ReadyFile         string      `json:"readyFile,omitempty"`
+	Collections       []string    `json:"collections"`
+	Covers            []string    `json:"covers,omitempty"`
+	LiveLink          bool        `json:"liveLink"`
+	LiveKey           string      `json:"liveKey,omitempty"`
+	InstructionDigest string      `json:"instructionDigest"`
+	EnvNames          []string    `json:"envNames"`
+	SassabyRoot       string      `json:"sassabyRoot"`
+	Storage           *StorageRef `json:"storage,omitempty"`
 }
 
 // SessionBoundRow states a fact the ready row could not know: the deferred agent
@@ -865,6 +919,11 @@ func (row SessionReadyRow) Validate() error {
 	}
 	if err := checkAppendDestination(row.SassabyRoot, row.Leaf, "session"); err != nil {
 		return err
+	}
+	if row.Storage != nil {
+		if err := row.Storage.Validate(); err != nil {
+			return err
+		}
 	}
 	if len(row.Collections) != len(AgentLogCollections) {
 		return fmt.Errorf("%w: ready row declares %d collections", ErrAgentLogRow, len(row.Collections))

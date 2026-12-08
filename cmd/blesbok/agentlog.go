@@ -36,6 +36,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -53,6 +54,12 @@ const (
 	// is `idle` and its verdict `stalled`. It is a flag, and it has a default only
 	// because a launch that omits it must still produce a verdict.
 	agentLogDefaultIdleTimeout = 20 * time.Minute
+	// The storage-v2 local filenames are FIXED for readers: liveness is one
+	// atomic object in -state-dir, and provider/summary rows are append-only
+	// JSONL in -log-dir.
+	livenessSnapshotName  = "liveness.json"
+	providerTelemetryName = "provider.jsonl"
+	summaryTelemetryName  = "summary.jsonl"
 )
 
 // ErrAgentLogClaim classifies a refused live claim, which is the one agent-log
@@ -86,6 +93,13 @@ type agentLogOptions struct {
 	readyFile    string // the launcher's readiness document, for external supervisors
 	envNames     []string
 	instructions string
+	// The v2 storage layout. Each destination is independent: an absent flag
+	// keeps that stream's legacy Sassaby append, so an old launch writes exactly
+	// what it wrote before. storageRoot only declares the layout on the ready
+	// row; it names no destination by itself.
+	storageRoot string
+	stateDir    string
+	logDir      string
 }
 
 // enabled reports whether this launch asked for an agent log.
@@ -134,6 +148,13 @@ func (o agentLogOptions) validate() error {
 	}
 	if o.readyFile != "" && (!filepath.IsAbs(o.readyFile) || filepath.Clean(o.readyFile) != o.readyFile) {
 		return fmt.Errorf("-agent-ready-file %q must be a clean absolute path", o.readyFile)
+	}
+	for _, dir := range []struct{ name, value string }{
+		{"-storage-root", o.storageRoot}, {"-state-dir", o.stateDir}, {"-log-dir", o.logDir},
+	} {
+		if dir.value != "" && (!filepath.IsAbs(dir.value) || filepath.Clean(dir.value) != dir.value) {
+			return fmt.Errorf("%s %q must be a clean absolute path", dir.name, dir.value)
+		}
 	}
 	if o.idleTimeout <= 0 {
 		return errors.New("-agent-idle-timeout must be greater than zero")
@@ -194,6 +215,7 @@ type agentLog struct {
 	options     agentLogOptions
 	root        string
 	leaf        string
+	storage     *runstore.StorageRef
 	instruction string
 
 	now      func() time.Time
@@ -335,10 +357,75 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 	if err = runstore.CheckIssueRef(options.issueRef, project, options.issue); err != nil {
 		return nil, err
 	}
+	if options.storageRoot != "" {
+		storage, storageErr := storageRefs(options.storageRoot, options.leaf, options.stateDir, options.logDir, store.Run)
+		if storageErr != nil {
+			return nil, storageErr
+		}
+		log.storage = storage
+	}
 	if err = log.claim(); err != nil {
 		return nil, err
 	}
 	return log, nil
+}
+
+// storageRefs derives the ready row's storage block. root and the leaf address
+// locate the issue; a run log directory the launcher named
+// (`<issue>/logs/<run-id>/telemetry`) supplies the contract's run id. Without
+// one, the block names this gateway's own run leaf so every member is still a
+// real, issue-scoped path rather than an invented sibling.
+//
+// `logDir` in the block is the run's log root (the contract's runDir), not the
+// telemetry subdirectory this launch passes as -log-dir.
+func storageRefs(root, leaf, stateDir, logDir, run string) (*runstore.StorageRef, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return nil, fmt.Errorf("-storage-root %q must be a clean absolute path", root)
+	}
+	project, err := runstore.CheckLeaf(leaf)
+	if err != nil {
+		return nil, err
+	}
+	issue, err := runstore.LeafIssue(leaf)
+	if err != nil {
+		return nil, err
+	}
+	issueDir := filepath.Join(root, project, strconv.FormatInt(issue, 10))
+	logsRoot := filepath.Join(issueDir, "logs")
+	runDir := ""
+	if logDir != "" {
+		candidate := logDir
+		if filepath.Base(candidate) == "telemetry" {
+			candidate = filepath.Dir(candidate)
+		}
+		if filepath.Dir(candidate) == logsRoot {
+			runDir = candidate
+		}
+	}
+	if runDir == "" {
+		name := strings.ReplaceAll(run, string(filepath.Separator), "-")
+		if name == "" || name == "." {
+			name = "run"
+		}
+		runDir = filepath.Join(logsRoot, name)
+	}
+	name := filepath.Base(runDir)
+	if stateDir == "" {
+		stateDir = filepath.Join(issueDir, "state")
+	}
+	ref := &runstore.StorageRef{
+		Root:        root,
+		IssueDir:    issueDir,
+		RunDir:      runDir,
+		LogDir:      runDir,
+		PlansDir:    filepath.Join(issueDir, "plans", name),
+		EvidenceDir: filepath.Join(issueDir, "evidence", name),
+		StateDir:    stateDir,
+	}
+	if err = ref.Validate(); err != nil {
+		return nil, err
+	}
+	return ref, nil
 }
 
 // header is the identity every row this writer emits carries. `run` and `host`
@@ -380,6 +467,7 @@ func (l *agentLog) ready() error {
 		InstructionDigest: l.instruction,
 		EnvNames:          append([]string(nil), l.options.envNames...),
 		SassabyRoot:       l.root,
+		Storage:           l.storage,
 	}
 	if err := row.Validate(); err != nil {
 		return err
@@ -387,9 +475,13 @@ func (l *agentLog) ready() error {
 	return l.emit("session", row)
 }
 
-// emit journals one row marked, then appends it to the leaf. The two writes are
-// ordered: the journal is the source of truth, and a row the journal refused is
-// never written to the leaf (D4).
+// emit journals one row marked, then publishes it to the destination this
+// launch selected. The journal is the source of truth, and a row the journal
+// refused is never published (D4). @session always stays in the leaf: it is the
+// identity every reader addresses. Provider and summary rows go to the
+// append-only telemetry JSONL when -log-dir is set; liveness rows replace
+// state/liveness.json when -state-dir is set. An absent flag keeps that stream's
+// legacy Sassaby append.
 func (l *agentLog) emit(collection string, row any) error {
 	payload, err := json.Marshal(row)
 	if err != nil {
@@ -406,11 +498,70 @@ func (l *agentLog) emit(collection string, row any) error {
 		l.recordFailure()
 		return err
 	}
-	if err = runstore.AppendCollection(l.root, l.leaf, collection, leafRow); err != nil {
+	switch {
+	case collection == "session":
+		err = runstore.AppendCollection(l.root, l.leaf, collection, leafRow)
+	case collection == "liveness" && l.options.stateDir != "":
+		err = writeLivenessSnapshot(l.options.stateDir, canonical)
+	case telemetryFilename(collection) != "" && l.options.logDir != "":
+		err = appendTelemetryRow(l.options.logDir, telemetryFilename(collection), leafRow)
+	default:
+		err = runstore.AppendCollection(l.root, l.leaf, collection, leafRow)
+	}
+	if err != nil {
 		l.recordFailure()
+	}
+	return err
+}
+
+// writeLivenessSnapshot replaces state/liveness.json with one complete JSON
+// object. SyncWrite writes a temporary sibling, fsyncs it, renames it over the
+// target and syncs the directories, so a reader sees the previous snapshot or
+// the next one and never a partial file.
+func writeLivenessSnapshot(dir string, payload []byte) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return fmt.Errorf("liveness directory %q must be a clean absolute path", dir)
+	}
+	data := append(append([]byte(nil), payload...), '\n')
+	return runstore.SyncWrite(filepath.Join(dir, livenessSnapshotName), data)
+}
+
+// telemetryFilename is the fixed file a routed collection appends to. The set
+// is closed: a collection without a local file takes the legacy Sassaby path.
+func telemetryFilename(collection string) string {
+	switch collection {
+	case "provider":
+		return providerTelemetryName
+	case "summary":
+		return summaryTelemetryName
+	}
+	return ""
+}
+
+// appendTelemetryRow appends one journal-linked row to <dir>/<fixed>.jsonl.
+// The file is append-only and every write is one complete line, so concurrent
+// emit calls cannot interleave a row.
+func appendTelemetryRow(dir, filename string, row []byte) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return fmt.Errorf("telemetry directory %q must be a clean absolute path", dir)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	return nil
+	path := filepath.Join(dir, filename)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	line := append(append([]byte(nil), row...), '\n')
+	written, writeErr := f.Write(line)
+	if writeErr == nil && written != len(line) {
+		writeErr = io.ErrShortWrite
+	}
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	return errors.Join(writeErr, f.Close())
 }
 
 // boundRow states every deferred fact known at now, or nil when none is known.
@@ -1182,22 +1333,22 @@ func (l *agentLog) claim() error {
 // unreadable or absent target is stale: a claim nobody can resolve is a claim
 // nobody is honouring. The owner record names the instance that took the claim,
 // so the liveness verdict read here is that instance's, not whichever instance
-// wrote the shared collection last.
+// wrote the shared state last.
 func (l *agentLog) staleClaim() bool {
 	target := l.linkTarget()
 	if target == "" {
 		return true
 	}
 	key := filepath.Base(l.link)
-	kind, instance := sessionClaim(target, key)
-	data, err := readTail(filepath.Join(target, "@liveness"))
-	if err != nil {
-		return true
-	}
+	kind, instance, stateDir := sessionClaim(target, key)
 	if kind == "" {
 		// An older claim, or a claim whose session row has scrolled out of the
 		// tail. Fall back to the collection's last verdict; a claim that cannot
 		// name its instance must not be replaced while the leaf still looks live.
+		data, err := readTail(filepath.Join(target, "@liveness"))
+		if err != nil {
+			return true
+		}
 		verdict := lastVerdict(data)
 		return verdict != "working" && verdict != "stalled"
 	}
@@ -1208,31 +1359,86 @@ func (l *agentLog) staleClaim() bool {
 		// A ready row that names no instance is not proof of death.
 		return false
 	}
+	if stateDir != "" {
+		// A v2 claim's liveness lives in state/liveness.json. The snapshot is
+		// shared by every instance on the issue, so only a row naming THIS
+		// instance can decide the claim; anything else is not evidence of death.
+		// The ready/bound row still proves the instance started, so a missing
+		// snapshot leaves the claim live.
+		row, ok := readLivenessSnapshot(filepath.Join(stateDir, "liveness.json"))
+		if !ok || row.Instance != instance {
+			return false
+		}
+		return row.Verdict != "working" && row.Verdict != "stalled"
+	}
+	data, err := readTail(filepath.Join(target, "@liveness"))
+	if err != nil {
+		return true
+	}
 	verdict := lastInstanceVerdict(data, instance)
 	return verdict != "working" && verdict != "stalled"
 }
 
+// livenessSnapshot is the single JSON object state/liveness.json holds.
+type livenessSnapshot struct {
+	Instance string `json:"instance"`
+	Verdict  string `json:"verdict"`
+}
+
+// readLivenessSnapshot reads a complete snapshot. A partial, absent or
+// unexpected file is not evidence: the caller treats it as unknown rather than
+// dead.
+func readLivenessSnapshot(path string) (livenessSnapshot, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return livenessSnapshot{}, false
+	}
+	var row livenessSnapshot
+	if json.Unmarshal(data, &row) != nil || row.Verdict == "" {
+		return livenessSnapshot{}, false
+	}
+	return row, true
+}
+
 // sessionClaim returns the newest session row written by the holder of one claim
-// key. The @session collection is shared by the worker and its observers, so the
-// row is selected by liveKey rather than by position.
-func sessionClaim(leaf, key string) (kind, instance string) {
+// key, including the storage block that says where its liveness lives. The
+// @session collection is shared by the worker and its observers, so the row is
+// selected by liveKey rather than by position.
+func sessionClaim(leaf, key string) (kind, instance, stateDir string) {
 	data, err := readTail(filepath.Join(leaf, "@session"))
 	if err != nil {
-		return "", ""
+		// An ordinary directory fixture writes the selector literally; a Sassaby
+		// mount serves the collection under `@session`. Both are the same file.
+		data, err = readTail(filepath.Join(leaf, "@session[_count]"))
+	}
+	if err != nil {
+		return "", "", ""
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	found := false
 	for index := len(lines) - 1; index >= 0; index-- {
 		var row struct {
 			Kind     string `json:"kind"`
 			LiveKey  string `json:"liveKey"`
 			Instance string `json:"instance"`
+			Storage  *struct {
+				StateDir string `json:"stateDir"`
+			} `json:"storage"`
 		}
 		if json.Unmarshal([]byte(strings.TrimSpace(lines[index])), &row) != nil || row.LiveKey != key {
 			continue
 		}
-		return row.Kind, row.Instance
+		if !found {
+			// The kind and instance come from the NEWEST row for this claim; the
+			// storage block may sit on an older ready row, because a bound row
+			// restates only the deferred facts.
+			kind, instance, found = row.Kind, row.Instance, true
+		}
+		if row.Storage != nil && row.Storage.StateDir != "" {
+			return kind, instance, row.Storage.StateDir
+		}
 	}
-	return "", ""
+	return kind, instance, ""
 }
 
 // readTail reads the bounded end of a collection. Claim checks run at startup,

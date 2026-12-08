@@ -123,6 +123,9 @@ func run(args []string) error {
 	stateRoot := flags.String("state-root", "", "persistent root containing raw and sassaby trees")
 	resumeRoot := flags.String("resume-root", "", "tree POST /v1/resume resolves recorded runs beneath (default <state-root>/raw; empty disables the endpoint)")
 	sassabyRoot := flags.String("sassaby-root", "", "Sassaby mount (default <state-root>/sassaby)")
+	storageRoot := flags.String("storage-root", "", "storage v2 root (<root>/<project>/<issue>/…); declares the ready row's storage block")
+	stateDir := flags.String("state-dir", "", "state directory for state/liveness.json (default: legacy @liveness append)")
+	logDir := flags.String("log-dir", "", "append-only telemetry directory for provider/summary JSONL (default: legacy Sassaby append)")
 	redactEnv := flags.String("redact-env", "", "comma-separated extra secret environment variable names")
 	recordSink := flags.String("record-sink", "", "optional http(s) endpoint that receives each committed journal line as a versioned, digested JSON body; any client may implement it")
 	recordSinkTokenEnv := flags.String("record-sink-token-env", "", "environment variable holding the bearer token sent to -record-sink (never a literal)")
@@ -162,7 +165,7 @@ func run(args []string) error {
 		instance: *agentInstance, step: *agentStep,
 		agent: *agentRole, observer: *agentObserver,
 		pid: *agentPID, parentPID: *parentPID, idleTimeout: *agentIdle,
-		instructions: *instructions,
+		instructions: *instructions, storageRoot: *storageRoot, stateDir: *stateDir, logDir: *logDir,
 	}
 	if *agentTokenEnv != "" {
 		agentLogs.controlToken = os.Getenv(*agentTokenEnv)
