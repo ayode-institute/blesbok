@@ -90,7 +90,9 @@ func immutableDigest(r Record) (string, error) {
 	}
 	if p := x.ProviderAttempt; p != nil {
 		c := *p
-		c.Lifecycle, c.Transport, c.Usage = Lifecycle{}, Transport{}, Usage{}
+		// Cost is measured at finish, like the usage and transport fields; a
+		// provider-reported charge must not change the attempt's identity.
+		c.Lifecycle, c.Transport, c.Usage, c.CostUSD = Lifecycle{}, Transport{}, Usage{}, nil
 		x.ProviderAttempt = &c
 	}
 	return DigestOf(x)

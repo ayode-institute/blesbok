@@ -483,3 +483,30 @@ func mustRecord(t *testing.T, r Record) Record {
 	}
 	return out
 }
+
+// The provider cost arrives on the finish update, so it is mutable evidence,
+// not part of the attempt's immutable identity.
+func TestProviderCostIsMutableIdentity(t *testing.T) {
+	attempt := func(cost *float64) Record {
+		return Record{SchemaVersion: SchemaVersion, Kind: string(KindProviderAttempt), RecordID: "attempt-1",
+			StreamID: "stream-1", Sequence: 1, Timestamp: "2026-12-08T00:00:00Z",
+			ProviderAttempt: &ProviderAttempt{GatewayID: "gateway-1", ModelCallID: "call-1",
+				Correlation: Correlation{Version: 1, Mode: "unattributed", Reason: "test"}, Ordinal: 1,
+				Provider: Known("vercel"), Model: Known("model"),
+				Lifecycle: Lifecycle{State: "active", Phase: "serving", StartedAt: "2026-12-08T00:00:00Z", UpdatedAt: "2026-12-08T00:00:00Z"},
+				Transport: Transport{Outcome: "pending"}, Usage: Usage{},
+				CostUSD: cost}}
+	}
+	zero := 0.0
+	first, err := immutableDigest(attempt(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := immutableDigest(attempt(&zero))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatalf("a measured cost changed the immutable identity: %s -> %s", first, second)
+	}
+}
