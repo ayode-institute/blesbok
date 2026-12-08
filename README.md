@@ -417,7 +417,8 @@ must be separate from the mount. Do not edit its files while mounted.
 │               └── psegments/
 │                   └── s<letters>.bin  append-only redacted payload segments
 ├── sassaby/                          live FUSE mount: agent-log leaf only
-│   ├── _live/                        relative symlink naming the live leaf
+│   ├── _live/                        the run writer's live leaf link
+│   ├── _locks/                       the agent log's live claim
 │   └── <project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/
 │       └── @session                  ready/bound/stop identity rows
 └── sassabystore/                     Sassaby-managed physical backing files
@@ -750,10 +751,11 @@ ABSENT until a tool-lifecycle feed exists: its absence is stated, never
 zero-filled, and the verdict never depends on it. The idle timeout is
 `-agent-idle-timeout` (default 20 m).
 
-The claim `<root>/_live/<project>-<8 digits>` is one relative symlink naming the
-leaf currently serving that issue. A claim whose target is still working refuses a
-launch — the only agent-log failure that does — while a stopped or dead claim is
-replaced. In v2 the claim reads `state/liveness.json` through the ready row's
+The agent log's claim `<root>/_locks/<project>-<8 digits>` is one relative
+symlink naming the leaf currently serving that issue. A claim whose target is
+still working refuses a launch — the only agent-log failure that does — while a
+stopped or dead claim is replaced. The board's `_live` link is the run writer's
+(Hartebeest); the claim is an internal lock and cannot overwrite it. In v2 the claim reads `state/liveness.json` through the ready row's
 `storage.stateDir`; a snapshot naming a different instance is not evidence of
 death, and a missing snapshot leaves a started claim live. A legacy claim reads
 the leaf's `@liveness`. Every other publish failure is counted: it appears as

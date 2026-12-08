@@ -332,10 +332,10 @@ func TestAgentLogLiveClaimMatrix(t *testing.T) {
 	}
 	// Link I/O failure: the live directory cannot be created.
 	options, store = agentLogFixtureFor(t, log)
-	if err := os.RemoveAll(filepath.Join(log.root, "_live")); err != nil {
+	if err := os.RemoveAll(filepath.Join(log.root, "_locks")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(log.root, "_live"), []byte("not a directory"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(log.root, "_locks"), []byte("not a directory"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	failed, err := openAgentLog(store, options)
@@ -361,13 +361,13 @@ func writeClaimTarget(t *testing.T, log *agentLog, row string) string {
 	if err := os.WriteFile(filepath.Join(target, "@liveness"), []byte(row+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(filepath.Join(log.root, "_live")); err != nil {
+	if err := os.RemoveAll(filepath.Join(log.root, "_locks")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(log.root, "_live"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(log.root, "_locks"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	relative, err := filepath.Rel(filepath.Join(log.root, "_live"), target)
+	relative, err := filepath.Rel(filepath.Join(log.root, "_locks"), target)
 	if err != nil {
 		t.Fatal(err)
 	}
