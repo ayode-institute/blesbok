@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -925,9 +926,9 @@ func TestAgentLogStorageV2RoutesTelemetryAndWritesNoProjection(t *testing.T) {
 	if err = log.Sample(); err != nil {
 		t.Fatal(err)
 	}
-	// The leaf carries @session ONLY: the other three are not Sassaby appends.
-	// An ordinary-directory fixture writes the `[_count]` selector literally,
-	// where a mount would serve the directory entry `@session`.
+	// The leaf carries @session and the completion @summary: the other streams
+	// stay in telemetry. An ordinary-directory fixture writes the `[_count]`
+	// selector literally, where a mount would serve the directory entry.
 	entries, err := os.ReadDir(log.leaf)
 	if err != nil {
 		t.Fatal(err)
@@ -936,8 +937,9 @@ func TestAgentLogStorageV2RoutesTelemetryAndWritesNoProjection(t *testing.T) {
 	for _, entry := range entries {
 		leafNames = append(leafNames, entry.Name())
 	}
-	if len(leafNames) != 1 || !strings.HasPrefix(leafNames[0], "@session") {
-		t.Fatalf("leaf carries %v, want only the @session collection", leafNames)
+	sort.Strings(leafNames)
+	if len(leafNames) != 2 || !strings.HasPrefix(leafNames[0], "@session") || !strings.HasPrefix(leafNames[1], "@summary") {
+		t.Fatalf("leaf carries %v, want the @session and @summary collections", leafNames)
 	}
 	// Telemetry is append-only JSONL under -log-dir, with the fixed reader names.
 	for _, telemetry := range []struct{ name, file string }{
@@ -1171,4 +1173,53 @@ func TestAgentLogStorageV2ClaimReadsLivenessSnapshot(t *testing.T) {
 		t.Fatalf("a stopped v2 claim was not replaceable: %v", err)
 	}
 	third.Stop("test", 0)
+}
+
+// The completion summary carries what a reader needs to total an agent's work:
+// prompt, cached and completion tokens, the provider-reported charge, and the
+// measured attempts that carried no charge, grouped for catalog pricing.
+func TestSummaryCarriesCostAndCachedUsage(t *testing.T) {
+	log, _ := openFixture(t)
+	log.Attempt(modelrouter.AttemptRecord{
+		RequestID: "req-priced", Attempt: 1, Provider: "vercel", Model: "model-b",
+		Outcome: "success", Duration: "1s", Terminal: "stop",
+		PromptTokensReported: 100, PromptTokensReportedMeasured: true,
+		PromptTokensCachedReported: 30, PromptTokensCachedReportedMeasured: true,
+		CompletionTokensReported: 40, CompletionTokensReportedMeasured: true,
+		CostUSD: 0.00125, CostUSDMeasured: true,
+	})
+	log.Attempt(modelrouter.AttemptRecord{
+		RequestID: "req-unpriced", Attempt: 1, Provider: "openrouter", Model: "model-a",
+		Outcome: "success", Duration: "1s", Terminal: "stop",
+		PromptTokensReported: 10, PromptTokensReportedMeasured: true,
+		CompletionTokensReported: 5, CompletionTokensReportedMeasured: true,
+	})
+	summaries := leafRows(t, log.leaf, "summary")
+	if len(summaries) != 2 {
+		t.Fatalf("summary rows = %d, want one per turn", len(summaries))
+	}
+	row := summaries[len(summaries)-1]
+	var tokens struct {
+		Prompt     *int64 `json:"prompt"`
+		Cached     *int64 `json:"cached"`
+		Completion *int64 `json:"completion"`
+	}
+	if err := json.Unmarshal(row["tokens"], &tokens); err != nil {
+		t.Fatal(err)
+	}
+	if tokens.Prompt == nil || *tokens.Prompt != 110 || tokens.Cached == nil || *tokens.Cached != 30 ||
+		tokens.Completion == nil || *tokens.Completion != 45 {
+		t.Fatalf("tokens = %+v", tokens)
+	}
+	if cost := rowString(t, row, "costUSD"); cost != "0.00125" {
+		t.Fatalf("costUSD = %q, want the recorded charge", cost)
+	}
+	var unpriced []runstore.UnpricedUsage
+	if err := json.Unmarshal(row["unpriced"], &unpriced); err != nil {
+		t.Fatal(err)
+	}
+	if len(unpriced) != 1 || unpriced[0].Provider != "openrouter" || unpriced[0].Model != "model-a" ||
+		unpriced[0].Prompt != 10 || unpriced[0].Completion != 5 {
+		t.Fatalf("unpriced = %+v", unpriced)
+	}
 }

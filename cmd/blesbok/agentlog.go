@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -257,8 +258,14 @@ type agentLog struct {
 	// tokens are cumulative sums of the provider's own reported counts. The
 	// boolean says the provider measured that count at least once; an unmeasured
 	// count stays absent rather than being reported as zero.
-	promptTokens, completionTokens, reasoningTokens int64
-	promptKnown, completionKnown, reasoningKnown    bool
+	promptTokens, cachedTokens, completionTokens, reasoningTokens int64
+	promptKnown, cachedKnown, completionKnown, reasoningKnown     bool
+	// costUSD is the sum of the charges the provider itself reported, and
+	// unpriced groups the measured attempts that reported none so a reader can
+	// price them from the catalog.
+	costUSD   float64
+	costKnown bool
+	unpriced  map[string]*runstore.UnpricedUsage
 	// The agent process identity is declared after startup in deferred mode, and
 	// is fixed once accepted. ticks==0 is the legacy immediate-pid launch, whose
 	// liveness check is /proc existence rather than a recorded identity.
@@ -501,6 +508,16 @@ func (l *agentLog) emit(collection string, row any) error {
 	switch {
 	case collection == "session":
 		err = runstore.AppendCollection(l.root, l.leaf, collection, leafRow)
+	case collection == "summary":
+		// The completion total belongs in the leaf: Oribi and every other reader
+		// of the fleet can sum usage and cost without opening a journal. The
+		// telemetry copy stays for the per-instance log.
+		err = runstore.AppendCollection(l.root, l.leaf, collection, leafRow)
+		if l.options.logDir != "" {
+			if telemetryErr := appendTelemetryRow(l.options.logDir, summaryTelemetryName, leafRow); err == nil {
+				err = telemetryErr
+			}
+		}
 	case collection == "liveness" && l.options.stateDir != "":
 		err = writeLivenessSnapshot(l.options.stateDir, canonical)
 	case telemetryFilename(collection) != "" && l.options.logDir != "":
@@ -970,10 +987,52 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 		l.reasoningTokens += int64(record.ReasoningTokensReported)
 		l.reasoningKnown = true
 	}
+	if record.PromptTokensCachedReportedMeasured {
+		l.cachedTokens += int64(record.PromptTokensCachedReported)
+		l.cachedKnown = true
+	}
+	if record.CostUSDMeasured && !math.IsNaN(record.CostUSD) && !math.IsInf(record.CostUSD, 0) {
+		l.costUSD += record.CostUSD
+		l.costKnown = true
+	} else if record.PromptTokensReportedMeasured || record.PromptTokensCachedReportedMeasured || record.CompletionTokensReportedMeasured {
+		if l.unpriced == nil {
+			l.unpriced = map[string]*runstore.UnpricedUsage{}
+		}
+		key := record.Provider + "\x00" + record.Model
+		entry := l.unpriced[key]
+		if entry == nil {
+			entry = &runstore.UnpricedUsage{Provider: record.Provider, Model: record.Model}
+			l.unpriced[key] = entry
+		}
+		if record.PromptTokensReportedMeasured {
+			entry.Prompt += int64(record.PromptTokensReported)
+		}
+		if record.PromptTokensCachedReportedMeasured {
+			entry.Cached += int64(record.PromptTokensCachedReported)
+		}
+		if record.CompletionTokensReportedMeasured {
+			entry.Completion += int64(record.CompletionTokensReported)
+		}
+	}
 	turns, modelCalls := l.turns, l.modelCalls
 	longestTurn, longestGap := l.longestTurn, l.longestGap
 	tokens := l.tokenTotalsLocked()
+	var cost *string
+	if l.costKnown {
+		text := strconv.FormatFloat(l.costUSD, 'f', -1, 64)
+		cost = &text
+	}
+	unpriced := make([]runstore.UnpricedUsage, 0, len(l.unpriced))
+	for _, item := range l.unpriced {
+		unpriced = append(unpriced, *item)
+	}
 	l.mu.Unlock()
+	sort.Slice(unpriced, func(i, j int) bool {
+		if unpriced[i].Provider != unpriced[j].Provider {
+			return unpriced[i].Provider < unpriced[j].Provider
+		}
+		return unpriced[i].Model < unpriced[j].Model
+	})
 	if modelChanged {
 		l.publishBound(now)
 	}
@@ -987,6 +1046,8 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 		LongestTurnMs: longestTurn.Milliseconds(),
 		LongestGapMs:  longestGap.Milliseconds(),
 		Tokens:        tokens,
+		CostUSD:       cost,
+		Unpriced:      unpriced,
 	}
 	if err := summary.Validate(); err != nil {
 		l.recordFailure()
@@ -998,13 +1059,17 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 // tokenTotalsLocked renders the cumulative provider counts. A count the
 // provider never measured is absent, never zero.
 func (l *agentLog) tokenTotalsLocked() *runstore.TokenTotals {
-	if !l.promptKnown && !l.completionKnown && !l.reasoningKnown {
+	if !l.promptKnown && !l.cachedKnown && !l.completionKnown && !l.reasoningKnown {
 		return nil
 	}
 	totals := &runstore.TokenTotals{}
 	if l.promptKnown {
 		value := l.promptTokens
 		totals.Prompt = &value
+	}
+	if l.cachedKnown {
+		value := l.cachedTokens
+		totals.Cached = &value
 	}
 	if l.completionKnown {
 		value := l.completionTokens

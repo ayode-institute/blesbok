@@ -314,8 +314,12 @@ type AttemptRecord struct {
 	CompletionTokensReportedMeasured       bool `json:"completion_tokens_reported_measured,omitempty"`
 	ReasoningTokensReported                int  `json:"reasoning_tokens_reported,omitempty"`
 	ReasoningTokensReportedMeasured        bool `json:"reasoning_tokens_reported_measured,omitempty"`
-	ContextWindowTokens                    int  `json:"context_window_tokens"`
-	ContextBudgetTokens                    int  `json:"context_budget_tokens"`
+	// CostUSD is the provider's own charge for the attempt, and CostUSDMeasured
+	// distinguishes a measured zero from absent.
+	CostUSD             float64 `json:"cost_usd,omitempty"`
+	CostUSDMeasured     bool    `json:"cost_usd_measured,omitempty"`
+	ContextWindowTokens int     `json:"context_window_tokens"`
+	ContextBudgetTokens int     `json:"context_budget_tokens"`
 	// PromptBytesPerToken is the ASSUMED divisor that turned PromptBytes into
 	// PromptTokensEstimate. Recording it makes the
 	// estimate recomputable from the row: the guard compares tokens with
@@ -389,6 +393,8 @@ func BuildAttemptRecord(event RoutingEvent) AttemptRecord {
 		CompletionTokensReportedMeasured:       event.CompletionTokensReportedMeasured,
 		ReasoningTokensReported:                event.ReasoningTokensReported,
 		ReasoningTokensReportedMeasured:        event.ReasoningTokensReportedMeasured,
+		CostUSD:                                event.CostUSD,
+		CostUSDMeasured:                        event.CostUSDMeasured,
 		ContextWindowTokens:                    event.ContextWindowTokens,
 		ContextBudgetTokens:                    event.ContextBudgetTokens,
 		Skipped:                                recordedSkipped(event.Skipped),
