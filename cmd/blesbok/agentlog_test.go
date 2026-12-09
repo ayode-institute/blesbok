@@ -711,7 +711,7 @@ func TestSummaryCarriesCumulativeTotals(t *testing.T) {
 		Completion *int64 `json:"completion"`
 		Reasoning  *int64 `json:"reasoning"`
 	}
-	if err := json.Unmarshal(row["tokens"], &tokens); err != nil {
+	if err := json.Unmarshal(row["tokenUsage"], &tokens); err != nil {
 		t.Fatal(err)
 	}
 	if tokens.Prompt == nil || *tokens.Prompt != 100 || tokens.Completion == nil || *tokens.Completion != 40 {
@@ -1204,7 +1204,7 @@ func TestSummaryCarriesCostAndCachedUsage(t *testing.T) {
 		Cached     *int64 `json:"cached"`
 		Completion *int64 `json:"completion"`
 	}
-	if err := json.Unmarshal(row["tokens"], &tokens); err != nil {
+	if err := json.Unmarshal(row["tokenUsage"], &tokens); err != nil {
 		t.Fatal(err)
 	}
 	if tokens.Prompt == nil || *tokens.Prompt != 110 || tokens.Cached == nil || *tokens.Cached != 30 ||

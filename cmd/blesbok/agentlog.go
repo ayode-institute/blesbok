@@ -1045,7 +1045,7 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 		ModelCalls:    modelCalls,
 		LongestTurnMs: longestTurn.Milliseconds(),
 		LongestGapMs:  longestGap.Milliseconds(),
-		Tokens:        tokens,
+		TokenUsage:    tokens,
 		CostUSD:       cost,
 		Unpriced:      unpriced,
 	}
