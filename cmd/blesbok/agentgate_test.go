@@ -319,3 +319,25 @@ func TestAgentLogLaunchRequiresACanonicalIssueRef(t *testing.T) {
 		t.Fatalf("a canonical issue ref was refused: %v", err)
 	}
 }
+
+// A working snapshot only proves a live claim while it is fresh. A dead step
+// leaves its last working snapshot behind; that must not pin the leaf.
+func TestLivenessClaimNeedsAFreshSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 9, 2, 30, 0, 0, time.UTC)
+	fresh := livenessSnapshot{Instance: "worker-A", Verdict: "working", TS: now.Add(-10 * time.Second).Format(time.RFC3339Nano)}
+	if !livenessClaimLive(fresh, now) {
+		t.Fatal("a fresh working snapshot was treated as dead")
+	}
+	old := livenessSnapshot{Instance: "worker-A", Verdict: "working", TS: now.Add(-5 * time.Minute).Format(time.RFC3339Nano)}
+	if livenessClaimLive(old, now) {
+		t.Fatal("a five-minute-old working snapshot was treated as live")
+	}
+	stopped := livenessSnapshot{Instance: "worker-A", Verdict: "dead", TS: now.Format(time.RFC3339Nano)}
+	if livenessClaimLive(stopped, now) {
+		t.Fatal("a terminal verdict was treated as live")
+	}
+	noStamp := livenessSnapshot{Instance: "worker-A", Verdict: "working"}
+	if livenessClaimLive(noStamp, now) {
+		t.Fatal("a snapshot without a timestamp was treated as live")
+	}
+}

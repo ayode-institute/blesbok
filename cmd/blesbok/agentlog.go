@@ -1434,7 +1434,7 @@ func (l *agentLog) staleClaim() bool {
 		if !ok || row.Instance != instance {
 			return false
 		}
-		return row.Verdict != "working" && row.Verdict != "stalled"
+		return !livenessClaimLive(row, time.Now())
 	}
 	data, err := readTail(filepath.Join(target, "@liveness"))
 	if err != nil {
@@ -1448,6 +1448,28 @@ func (l *agentLog) staleClaim() bool {
 type livenessSnapshot struct {
 	Instance string `json:"instance"`
 	Verdict  string `json:"verdict"`
+	TS       string `json:"ts"`
+}
+
+// claimLivenessStaleAfter is how old a working liveness snapshot may be before
+// it stops proving that its claim is live. The snapshot is written on a short
+// background cadence, so a much older one belongs to a process that stopped
+// without a stop row (a killed step) and must not pin the leaf's claim forever.
+const claimLivenessStaleAfter = 90 * time.Second
+
+// livenessClaimLive reports whether a snapshot still proves a live claim. A
+// terminal verdict is never live; a working or stalled verdict is live only
+// while its snapshot is fresh. A snapshot with no readable timestamp cannot
+// prove liveness.
+func livenessClaimLive(row livenessSnapshot, now time.Time) bool {
+	if row.Verdict != "working" && row.Verdict != "stalled" {
+		return false
+	}
+	stamp, err := time.Parse(time.RFC3339Nano, row.TS)
+	if err != nil {
+		return false
+	}
+	return now.Sub(stamp) <= claimLivenessStaleAfter
 }
 
 // readLivenessSnapshot reads a complete snapshot. A partial, absent or
