@@ -802,12 +802,16 @@ type UnpricedUsage struct {
 // @provider is where the per-attempt facts live.
 type SummaryRow struct {
 	RowHeader
-	Turns         int          `json:"turns"`
-	ModelCalls    int          `json:"modelCalls"`
-	ToolCalls     *int         `json:"toolCalls,omitempty"`
-	LongestTurnMs int64        `json:"longestTurnMs"`
-	LongestGapMs  int64        `json:"longestGapMs"`
-	Tokens        *TokenTotals `json:"tokens,omitempty"`
+	Turns         int   `json:"turns"`
+	ModelCalls    int   `json:"modelCalls"`
+	ToolCalls     *int  `json:"toolCalls,omitempty"`
+	LongestTurnMs int64 `json:"longestTurnMs"`
+	LongestGapMs  int64 `json:"longestGapMs"`
+	// TokenUsage is the completion's cumulative token totals. The member is NOT
+	// named "tokens": the registry's secret redactor replaces any field whose
+	// key ends in "tokens", which would erase the measurement before it reached
+	// a reader.
+	TokenUsage *TokenTotals `json:"tokenUsage,omitempty"`
 	// CostUSD is the sum of the provider-reported charges for this instance, as
 	// canonical non-negative decimal text. Absent means no attempt reported one.
 	CostUSD *string `json:"costUSD,omitempty"`
@@ -1025,8 +1029,8 @@ func (row SummaryRow) Validate() error {
 	if row.ToolCalls != nil && *row.ToolCalls < 0 {
 		return fmt.Errorf("%w: summary row has a negative tool count", ErrAgentLogRow)
 	}
-	if row.Tokens != nil {
-		for _, count := range []*int64{row.Tokens.Prompt, row.Tokens.Cached, row.Tokens.Completion, row.Tokens.Reasoning} {
+	if row.TokenUsage != nil {
+		for _, count := range []*int64{row.TokenUsage.Prompt, row.TokenUsage.Cached, row.TokenUsage.Completion, row.TokenUsage.Reasoning} {
 			if count != nil && *count < 0 {
 				return fmt.Errorf("%w: summary row has a negative token count", ErrAgentLogRow)
 			}
