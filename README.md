@@ -113,6 +113,10 @@ The optional OpenCode credential broker remains available when
 `OPENCODE_SOURCE_REGISTRATION`, or `${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json`.
 An OpenCode service is not needed for environment-only use.
 
+## Configuration files
+
+Blesbok has no user-level configuration file. `-config <path>` names the agent projection — `providers` and `agents` in one document — that its parent (Klipspringer, or `hartebeest plan`) materializes for the run. Provider credentials come from the environment variables the document names (`api_key_env`), never from the file.
+
 ## Validate and run
 
 Mount the structured store as described in [Run storage](#run-storage-and-directory-structure),
