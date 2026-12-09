@@ -616,9 +616,11 @@ once and reported, and the same lines can be delivered again later. Omitting
 ### Agent log
 
 An instance that is TOLD which leaf it owns publishes a per-agent log. In
-storage v2 only its `@session` identity stays in that leaf of the Sassaby mount;
-liveness and provider/summary telemetry go to the explicit state and log
-directories. A launch that names neither keeps the legacy four-collection leaf.
+storage v2 its `@session` identity and its completion `@summary` stay in that
+leaf of the Sassaby mount, so a fleet reader can total an agent's usage and cost
+without opening a journal; liveness and provider telemetry go to the explicit
+state and log directories. A launch that names neither keeps the legacy
+four-collection leaf.
 
 ```sh
 ./bin/blesbok -config agents.json -instructions manifest.json ... \
@@ -689,7 +691,8 @@ issue tree. Pass all three flags:
 | `<leaf>/@session` (Sassaby) | `ready` (leaf, `readyFile`, `sassabyRoot`, `collections`, `storage`, `liveLink`, instruction digest, environment variable NAMES, and the pid when the launch supplied it), `bound` (the deferred pid, the native session id and the resolved model, as each becomes known), and `stop` (reason, exit code, wall time, lost writes, and the killed-tree count when the launcher reports it) |
 | `<state-dir>/liveness.json` | ONE JSON object: state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes |
 | `<log-dir>/provider.jsonl` | `attempt` (route, model, profile, effort, prompt and completion bounds), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
-| `<log-dir>/summary.jsonl` | the live totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, and cumulative tokens when reported |
+| `<leaf>/@summary` (Sassaby) | the completion totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, cumulative prompt/cached/completion/reasoning tokens when reported, the sum of provider-reported charges as canonical decimal `costUSD`, and `unpriced` groups (provider, model, prompt, cached, completion) for measured attempts that reported no charge |
+| `<log-dir>/summary.jsonl` | a telemetry copy of the same completion rows when `-log-dir` is set |
 
 `liveness.json` is replaced atomically: a temporary sibling is fsynced and
 renamed over the target, so a reader sees a complete previous or next snapshot
@@ -718,10 +721,12 @@ log root, which is the contract's `runDir`; Blesbok's own telemetry goes in its
 legacy ready row was written.
 
 **Each flag is independent.** If `-state-dir` is absent, liveness rows keep their
-legacy `@liveness` append; if `-log-dir` is absent, provider and summary rows keep
-their legacy `@provider`/`@summary` appends. Old launches therefore write exactly
-what they wrote before. Supplying the flags stops those appends: in v2 the leaf
-carries only `@session`, and no `projection-v1` directory is created.
+legacy `@liveness` append; if `-log-dir` is absent, provider rows keep their
+legacy `@provider` append. The completion `@summary` is always a leaf row,
+because it is the fleet's usage-and-cost record; `-log-dir` only adds its
+telemetry copy. Old launches therefore write exactly what they wrote before.
+Supplying the flags stops the other appends: in v2 the leaf carries `@session`
+and `@summary`, and no `projection-v1` directory is created.
 
 Every row opens with the same header: `v`, `ts` (RFC 3339 UTC), the canonical
 `issue`, the writer's `run` and `host`, and the instance's `step`, `instance` and

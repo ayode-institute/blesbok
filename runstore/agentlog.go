@@ -782,8 +782,19 @@ type SessionStopRow struct {
 // out rather than reporting a zero.
 type TokenTotals struct {
 	Prompt     *int64 `json:"prompt,omitempty"`
+	Cached     *int64 `json:"cached,omitempty"`
 	Completion *int64 `json:"completion,omitempty"`
 	Reasoning  *int64 `json:"reasoning,omitempty"`
+}
+
+// UnpricedUsage is one provider/model's measured attempts with no recorded
+// charge, grouped so a reader can price the completion without the journal.
+type UnpricedUsage struct {
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Prompt     int64  `json:"prompt"`
+	Cached     int64  `json:"cached,omitempty"`
+	Completion int64  `json:"completion"`
 }
 
 // SummaryRow is the live total at a turn boundary: one row per completed turn,
@@ -797,7 +808,18 @@ type SummaryRow struct {
 	LongestTurnMs int64        `json:"longestTurnMs"`
 	LongestGapMs  int64        `json:"longestGapMs"`
 	Tokens        *TokenTotals `json:"tokens,omitempty"`
+	// CostUSD is the sum of the provider-reported charges for this instance, as
+	// canonical non-negative decimal text. Absent means no attempt reported one.
+	CostUSD *string `json:"costUSD,omitempty"`
+	// Unpriced holds the measured attempts whose charge the provider did not
+	// report, grouped by provider/model. A reader prices them from the catalog
+	// and must not treat a missing price as a zero charge.
+	Unpriced []UnpricedUsage `json:"unpriced,omitempty"`
 }
+
+// summaryCostPattern is the one canonical form for a charge: a non-negative
+// decimal, never an exponent, a sign or a leading zero.
+var summaryCostPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]+)?$`)
 
 // RowCoverNames are the ready row's declared collections: the four bare
 // collection names RecordRaw accepts, without the `@` the mount addresses them
@@ -1004,10 +1026,18 @@ func (row SummaryRow) Validate() error {
 		return fmt.Errorf("%w: summary row has a negative tool count", ErrAgentLogRow)
 	}
 	if row.Tokens != nil {
-		for _, count := range []*int64{row.Tokens.Prompt, row.Tokens.Completion, row.Tokens.Reasoning} {
+		for _, count := range []*int64{row.Tokens.Prompt, row.Tokens.Cached, row.Tokens.Completion, row.Tokens.Reasoning} {
 			if count != nil && *count < 0 {
 				return fmt.Errorf("%w: summary row has a negative token count", ErrAgentLogRow)
 			}
+		}
+	}
+	if row.CostUSD != nil && !summaryCostPattern.MatchString(*row.CostUSD) {
+		return fmt.Errorf("%w: summary row has a non-canonical cost", ErrAgentLogRow)
+	}
+	for _, item := range row.Unpriced {
+		if item.Prompt < 0 || item.Cached < 0 || item.Completion < 0 {
+			return fmt.Errorf("%w: summary row has a negative unpriced count", ErrAgentLogRow)
 		}
 	}
 	return nil

@@ -635,6 +635,11 @@ type RoutingEvent struct {
 	CompletionTokensReportedMeasured bool
 	ReasoningTokensReported          int
 	ReasoningTokensReportedMeasured  bool
+	// CostUSD is the provider's own charge for this attempt when its usage frame
+	// reported one, and CostUSDMeasured distinguishes a measured zero from
+	// absent.
+	CostUSD         float64
+	CostUSDMeasured bool
 	// Error is the structured failure detail, including the original wrapped
 	// read error; IdleWatchdog says our own watchdog fired rather than the
 	// provider failing.
@@ -2800,6 +2805,8 @@ func (r *Router) recordAttempt(facts attemptFacts) {
 		event.CompletionTokensReportedMeasured = facts.Stats.CompletionTokensReportedMeasured
 		event.ReasoningTokensReported = facts.Stats.ReasoningTokensReported
 		event.ReasoningTokensReportedMeasured = facts.Stats.ReasoningTokensReportedMeasured
+		event.CostUSD = facts.Stats.CostUSD
+		event.CostUSDMeasured = facts.Stats.CostUSDMeasured
 	}
 	event.Error, event.IdleWatchdog = describeAttemptFailure(facts)
 	// The cooldown exemption is DECIDED only for a fallback attempt that
