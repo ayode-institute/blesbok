@@ -374,3 +374,39 @@ func TestLiveProjectionBoundsWorkAndMatchesReplay(t *testing.T) {
 		}
 	}
 }
+
+// The frame collections are written through the page cache: a reader sees them
+// immediately, and a decision row still takes the synced path.
+func TestStreamCollectionsAreWrittenWithoutASync(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	identity := func(body []byte) ([]byte, error) { return body, nil }
+	store, err := New(dir, "router-1", identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record("streams", map[string]any{"frame": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record("requests", map[string]any{"turn": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(store.Dir, "journal", segmentName(0)+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"collection":"streams"`) || !strings.Contains(string(body), `"collection":"requests"`) {
+		t.Fatalf("the journal lacks a row:\n%s", body)
+	}
+	if syncedCollection("streams") || syncedCollection("payloads") {
+		t.Fatal("a frame collection is still synced")
+	}
+	if !syncedCollection("lifecycle") || !syncedCollection("configuration") {
+		t.Fatal("a decision collection lost its sync")
+	}
+}

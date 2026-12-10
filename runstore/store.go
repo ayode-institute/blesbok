@@ -498,6 +498,21 @@ func (s *Store) prepareJournalLocked(collection string, data []byte, unprojected
 	return journalEntry{event: event, line: line, segment: segment, offset: offset, count: count, path: path}, nil
 }
 
+// streamCollections are the rows a running generation produces: one per frame,
+// a few hundred bytes each, tens a second. Syncing each one turns every frame
+// into a journal transaction and makes the disk write many times the bytes the
+// record holds, so they are written through the page cache instead: a reader
+// sees them at once, and a machine that loses power loses at most the frames of
+// the last instant. Turns, lifecycle, configuration and every record a decision
+// rests on keep the synced append.
+func syncedCollection(collection string) bool {
+	switch collection {
+	case "payloads", "streams":
+		return false
+	}
+	return true
+}
+
 // commitJournalLocked is the durable second half: the journal directory checks,
 // the append-position check, the write, the two syncs — and only then the
 // in-memory advance and the record sink. On failure it mutates nothing.
@@ -538,7 +553,7 @@ func (s *Store) commitJournalLocked(entry journalEntry) error {
 					err = io.ErrShortWrite
 				}
 			}
-			if err == nil {
+			if err == nil && syncedCollection(entry.event.Collection) {
 				err = f.Sync()
 			}
 			err = errors.Join(err, f.Close())
