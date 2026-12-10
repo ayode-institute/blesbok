@@ -260,15 +260,11 @@ func SyncWrite(path string, data []byte) error {
 	if err = os.Rename(temp, path); err != nil {
 		return err
 	}
-	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		if err = syncDir(dir); err != nil {
-			return err
-		}
-		if filepath.Dir(dir) == dir {
-			break
-		}
-	}
-	return nil
+	// Only the directory the file was renamed into has a changed entry: the
+	// ancestors' entries are untouched by a rename within an existing directory,
+	// and syncing each of them turns every published row into several metadata
+	// writes.
+	return syncDir(filepath.Dir(path))
 }
 func syncDir(path string) error {
 	f, e := os.Open(path)
@@ -520,7 +516,15 @@ func (s *Store) commitJournalLocked(entry journalEntry) error {
 	}
 	if err == nil {
 		var f *os.File
-		f, err = s.rawRoot.OpenFile(filepath.Join("journal", segmentName(entry.segment)+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+		name := filepath.Join("journal", segmentName(entry.segment)+".jsonl")
+		created := false
+		f, err = s.rawRoot.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_EXCL|syscall.O_NOFOLLOW, 0600)
+		if os.IsExist(err) {
+			created, err = false, nil
+			f, err = s.rawRoot.OpenFile(name, os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+		} else if err == nil {
+			created = true
+		}
 		if err == nil {
 			info, statErr := f.Stat()
 			err = statErr
@@ -539,7 +543,9 @@ func (s *Store) commitJournalLocked(entry journalEntry) error {
 			}
 			err = errors.Join(err, f.Close())
 		}
-		if err == nil {
+		if err == nil && created {
+			// The directory entry changed only when this append created the
+			// segment; syncing it on every row makes each frame a metadata write.
 			err = syncDir(filepath.Dir(entry.path))
 		}
 		if err == nil {
