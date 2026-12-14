@@ -54,7 +54,13 @@ const (
 	// agentLogDefaultIdleTimeout is the per-step silence after which the instance
 	// is `idle` and its verdict `stalled`. It is a flag, and it has a default only
 	// because a launch that omits it must still produce a verdict.
-	agentLogDefaultIdleTimeout = 20 * time.Minute
+	// Raised from 20 minutes on 2026-12-14: a legitimate single tool call can run
+	// longer than that. #8123's delivery sat inside one infrastructure check —
+	// blue 35 minutes, then green — producing no agent turn, and the 20-minute
+	// window declared the instance stalled three times after the BVT and both
+	// checks had already passed. Hartebeest's own --idle-timeout still bounds
+	// abandonment, so this is the reply-verdict window, not the route's budget.
+	agentLogDefaultIdleTimeout = 90 * time.Minute
 	// The storage-v2 local filenames are FIXED for readers: liveness is one
 	// atomic object in -state-dir, and provider/summary rows are append-only
 	// JSONL in -log-dir.
