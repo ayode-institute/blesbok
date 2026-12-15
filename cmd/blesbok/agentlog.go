@@ -1411,7 +1411,7 @@ func (l *agentLog) staleClaim() bool {
 		return true
 	}
 	key := filepath.Base(l.link)
-	kind, instance, stateDir, pid := sessionClaimProcess(target, key)
+	kind, instance, stateDir, host, pid := sessionClaimProcess(target, key)
 	if kind == "" {
 		// An older claim, or a claim whose session row has scrolled out of the
 		// tail. Fall back to the collection's last verdict; a claim that cannot
@@ -1438,10 +1438,11 @@ func (l *agentLog) staleClaim() bool {
 		// snapshot leaves the claim live.
 		row, ok := readLivenessSnapshot(filepath.Join(stateDir, "liveness.json"))
 		if !ok || row.Instance != instance {
-			// The snapshot cannot speak for this holder. Its own pid can: an
-			// instance that died before publishing would otherwise hold the leaf
-			// against every later step, which is what stalled a route for hours.
-			if pid > 0 && !processAlive(pid) {
+			// The snapshot cannot speak for this holder. Its session row can, but
+			// only from the host that wrote it: an instance that died before
+			// publishing would otherwise hold the leaf against every later step,
+			// while a pid that lives on another machine proves nothing here.
+			if claimHolderGone(l.procRoot, host, l.store.Host(), pid) {
 				return true
 			}
 			return false
@@ -1469,20 +1470,21 @@ type livenessSnapshot struct {
 // without a stop row (a killed step) and must not pin the leaf's claim forever.
 const claimLivenessStaleAfter = 90 * time.Second
 
-// processAlive reports whether a pid is a running process. A pid the runtime
-// cannot signal is not evidence either way, so it is treated as alive.
-func processAlive(pid int) bool {
-	if pid <= 0 {
+// claimHolderGone reports whether a claim's session row proves its holder
+// stopped: the row named a pid, was written on this host, and /proc carries no
+// process with that pid. A pid from another host cannot be judged from this
+// host's table, and a row that names no pid proves nothing, so both stay live.
+// A pid that exists is alive by this test even if the number was recycled, which
+// keeps the rule the conservative one: only absence reaps.
+func claimHolderGone(procRoot, host, localHost string, pid int) bool {
+	if pid <= 0 || host == "" || localHost == "" || host != localHost {
 		return false
 	}
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return true
+	if procRoot == "" {
+		procRoot = "/proc"
 	}
-	if err := process.Signal(syscall.Signal(0)); err != nil {
-		return errors.Is(err, syscall.EPERM)
-	}
-	return true
+	_, err := os.Stat(filepath.Join(procRoot, strconv.Itoa(pid)))
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // livenessClaimLive reports whether a snapshot still proves a live claim. A
@@ -1520,15 +1522,17 @@ func readLivenessSnapshot(path string) (livenessSnapshot, bool) {
 // @session collection is shared by the worker and its observers, so the row is
 // selected by liveKey rather than by position.
 func sessionClaim(leaf, key string) (kind, instance, stateDir string) {
-	kind, instance, stateDir, _ = sessionClaimProcess(leaf, key)
+	kind, instance, stateDir, _, _ = sessionClaimProcess(leaf, key)
 	return kind, instance, stateDir
 }
 
-// sessionClaimProcess is sessionClaim and the pid the holder recorded. The pid
-// is the only fact that can settle a claim whose liveness snapshot names another
-// instance: an instance that binds and dies before publishing has no snapshot of
-// its own, and the shared file would keep its claim alive for ever.
-func sessionClaimProcess(leaf, key string) (kind, instance, stateDir string, pid int) {
+// sessionClaimProcess is sessionClaim and the facts that can settle a claim the
+// snapshot cannot speak for: the pid the holder recorded, and the host that
+// recorded it. A pid is only meaningful on the machine whose table it came from,
+// so the host travels with it. An instance that binds and dies before publishing
+// has no snapshot of its own, and the shared file would keep its claim alive for
+// ever.
+func sessionClaimProcess(leaf, key string) (kind, instance, stateDir, host string, pid int) {
 	data, err := readTail(filepath.Join(leaf, "@session"))
 	if err != nil {
 		// An ordinary directory fixture writes the selector literally; a Sassaby
@@ -1536,13 +1540,14 @@ func sessionClaimProcess(leaf, key string) (kind, instance, stateDir string, pid
 		data, err = readTail(filepath.Join(leaf, "@session[_count]"))
 	}
 	if err != nil {
-		return "", "", "", 0
+		return "", "", "", "", 0
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	found := false
 	for index := len(lines) - 1; index >= 0; index-- {
 		var row struct {
 			Kind     string `json:"kind"`
+			Host     string `json:"host"`
 			LiveKey  string `json:"liveKey"`
 			Instance string `json:"instance"`
 			PID      int    `json:"pid"`
@@ -1554,16 +1559,16 @@ func sessionClaimProcess(leaf, key string) (kind, instance, stateDir string, pid
 			continue
 		}
 		if !found {
-			// The kind and instance come from the NEWEST row for this claim; the
-			// storage block may sit on an older ready row, because a bound row
-			// restates only the deferred facts.
-			kind, instance, pid, found = row.Kind, row.Instance, row.PID, true
+			// The kind, instance, host and pid come from the NEWEST row for this
+			// claim; the storage block may sit on an older ready row, because a
+			// bound row restates only the deferred facts.
+			kind, instance, host, pid, found = row.Kind, row.Instance, row.Host, row.PID, true
 		}
 		if row.Storage != nil && row.Storage.StateDir != "" {
-			return kind, instance, row.Storage.StateDir, pid
+			return kind, instance, row.Storage.StateDir, host, pid
 		}
 	}
-	return kind, instance, "", pid
+	return kind, instance, "", host, pid
 }
 
 // readTail reads the bounded end of a collection. Claim checks run at startup,

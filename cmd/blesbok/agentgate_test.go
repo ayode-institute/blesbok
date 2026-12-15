@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -339,5 +340,62 @@ func TestLivenessClaimNeedsAFreshSnapshot(t *testing.T) {
 	noStamp := livenessSnapshot{Instance: "worker-A", Verdict: "working"}
 	if livenessClaimLive(noStamp, now) {
 		t.Fatal("a snapshot without a timestamp was treated as live")
+	}
+}
+
+// A holder that bound the claim and died before publishing state/liveness.json
+// leaves only its session row: the pid it recorded is the one fact that can
+// settle the claim. A pid is only meaningful on the host whose process table
+// carries it, so the row's host decides whether this machine may look at all.
+// The pid absent from this host's table releases the claim; a pid still present,
+// a row written by another host, and a row that names no pid all stay live.
+func TestStaleClaimReapsADeadHolderOnlyOnTheHostThatWroteIt(t *testing.T) {
+	log, _ := openFixture(t)
+	log.procRoot = t.TempDir()
+	// A process the fake table says is running (the claim must survive it).
+	if err := os.Mkdir(filepath.Join(log.procRoot, "4242"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := writeClaimTarget(t, log, `{"verdict":"working"}`)
+	if err := os.Remove(filepath.Join(target, "@liveness")); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Base(log.link)
+	writeSessionRows := func(host string, pid int) {
+		t.Helper()
+		// No liveness.json: the snapshot cannot speak for this holder.
+		stateDir := t.TempDir()
+		header := `"v":1,"ts":"2026-12-14T00:00:00Z","issue":"ayode-institute/blesbok#1",` +
+			`"run":"run-fixture","host":"` + host + `","step":"planned-13",` +
+			`"instance":"dead-instance","agent":"agent-reviewer"`
+		ready := `{` + header + `,"kind":"ready","pid":` + strconv.Itoa(pid) +
+			`,"liveKey":"` + key + `","storage":{"stateDir":"` + stateDir + `"}}`
+		bound := `{` + header + `,"kind":"bound","pid":` + strconv.Itoa(pid) +
+			`,"liveKey":"` + key + `"}`
+		if err := os.WriteFile(filepath.Join(target, "@session[_count]"), []byte(ready+"\n"+bound+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The holder ran here and its pid is gone: stale.
+	writeSessionRows(log.store.Host(), 4243)
+	if !log.staleClaim() {
+		t.Fatal("a dead holder's claim was not released on its own host")
+	}
+	// The same row read here, but written by another host: this table cannot
+	// speak for a pid elsewhere, so the claim stays live.
+	writeSessionRows("another-host.example", 4243)
+	if log.staleClaim() {
+		t.Fatal("a claim written by another host was released from this one")
+	}
+	// The pid still runs here: live.
+	writeSessionRows(log.store.Host(), 4242)
+	if log.staleClaim() {
+		t.Fatal("a running holder's claim was released")
+	}
+	// No pid recorded: nothing proves death, so live.
+	writeSessionRows(log.store.Host(), 0)
+	if log.staleClaim() {
+		t.Fatal("a claim with no pid was released")
 	}
 }
