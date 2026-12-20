@@ -22,6 +22,7 @@ package main
 //     read one snapshot.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -43,6 +44,7 @@ import (
 
 	"github.com/ayode-institute/blesbok/modelrouter"
 	"github.com/ayode-institute/blesbok/runstore"
+	"github.com/ayode-institute/kudu"
 )
 
 const (
@@ -107,6 +109,9 @@ type agentLogOptions struct {
 	storageRoot string
 	stateDir    string
 	logDir      string
+	// claim is the lock client. It is nil in production, where the gateway
+	// opens the fleet's Kudu store; tests inject one over an in-memory backend.
+	claim claimClient
 }
 
 // enabled reports whether this launch asked for an agent log.
@@ -284,10 +289,17 @@ type agentLog struct {
 	progressSource func() uint64
 	// admit is the gateway's frame-identity gate. The agent log asks it rather
 	// than keeping a second gate, so "new work" means one thing in both places.
-	admit    func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool
-	liveLink bool
-	link     string
-	liveRoot string
+	admit func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool
+	// liveKey is the worker or observer slot this instance writes under. It is
+	// row identity, not a lock: the lock is the Kudu claim below.
+	liveKey string
+	claim   claimClient
+	// claimID and claimToken are the Kudu lock this writer holds. A lost claim
+	// refuses every later write; the lock is never silently re-taken.
+	claimID    string
+	claimToken string
+	claimLost  bool
+	claimErr   error
 	// started says the cadence goroutine is running, so Stop knows whether there
 	// is a goroutine to drain before it publishes the stop row.
 	started bool
@@ -337,8 +349,7 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		turnStarted: map[string]time.Time{},
 		state:       "starting",
 		startedAt:   time.Now(),
-		liveRoot:    filepath.Join(options.root, "_locks"),
-		link:        filepath.Join(options.root, "_locks", liveKey),
+		liveKey:     liveKey,
 		stop:        make(chan struct{}),
 		sample:      make(chan struct{}, 1),
 		done:        make(chan struct{}),
@@ -357,10 +368,6 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		log.parent = parent
 	}
 	log.lastGrowth = log.startedAt
-	log.link, err = filepath.Abs(log.link)
-	if err != nil {
-		return nil, err
-	}
 	if project == "" {
 		return nil, fmt.Errorf("%w: leaf %q names no project", runstore.ErrAgentLogRow, options.leaf)
 	}
@@ -377,7 +384,14 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		}
 		log.storage = storage
 	}
-	if err = log.claim(); err != nil {
+	if options.claim == nil {
+		options.claim, err = openClaimClient(options.root)
+		if err != nil {
+			return nil, err
+		}
+	}
+	log.claim = options.claim
+	if err = log.claimLock(); err != nil {
 		return nil, err
 	}
 	return log, nil
@@ -475,8 +489,8 @@ func (l *agentLog) ready() error {
 		Leaf:              l.leaf,
 		ReadyFile:         l.options.readyFile,
 		Collections:       runstore.RowCoverNames(),
-		LiveLink:          l.liveLink,
-		LiveKey:           filepath.Base(l.link),
+		LiveLink:          l.claimHeld(),
+		LiveKey:           l.liveKey,
 		InstructionDigest: l.instruction,
 		EnvNames:          append([]string(nil), l.options.envNames...),
 		SassabyRoot:       l.root,
@@ -496,6 +510,12 @@ func (l *agentLog) ready() error {
 // state/liveness.json when -state-dir is set. An absent flag keeps that stream's
 // legacy Sassaby append.
 func (l *agentLog) emit(collection string, row any) error {
+	// Admission comes first: a broken lock refuses every later write, including
+	// the journal row below. This is the check that makes the lock real.
+	if err := l.verifyClaim(); err != nil {
+		l.recordFailure()
+		return err
+	}
 	payload, err := json.Marshal(row)
 	if err != nil {
 		l.recordFailure()
@@ -603,7 +623,7 @@ func (l *agentLog) boundRow(now time.Time) *runstore.SessionBoundRow {
 		return nil
 	}
 	return &runstore.SessionBoundRow{
-		RowHeader: l.header(now), Kind: "bound", LiveKey: filepath.Base(l.link),
+		RowHeader: l.header(now), Kind: "bound", LiveKey: l.liveKey,
 		PID: pid, SessionID: sessionID, Model: model,
 	}
 }
@@ -1358,6 +1378,7 @@ func (l *agentLog) run() {
 		case <-window.C:
 			l.flush()
 		case <-tick.C:
+			l.renewClaim()
 			_ = l.Sample()
 		case <-l.sample:
 			_ = l.Sample()
@@ -1367,278 +1388,237 @@ func (l *agentLog) run() {
 	}
 }
 
-// claim takes the live link, refusing only when another LIVE instance holds it.
-func (l *agentLog) claim() error {
-	if err := os.MkdirAll(l.liveRoot, 0700); err != nil {
-		l.recordFailure()
-		return nil
+// claimClient is the slice of Kudu the agent log needs.
+type claimClient interface {
+	Acquire(context.Context, kudu.AcquireRequest) (kudu.Grant, error)
+	Renew(context.Context, kudu.RenewRequest) (kudu.RenewResult, error)
+	Verify(context.Context, kudu.VerifyRequest) (kudu.VerifyResult, error)
+	Release(context.Context, kudu.ReleaseRequest) (kudu.ReleaseResult, error)
+}
+
+// errAgentLogClaimLost is the write refusal after the lock was broken.
+var errAgentLogClaimLost = errors.New("agent-log: the lock was broken; refusing to write")
+
+// openClaimClient opens the fleet's Kudu store at <sassaby-root>/fleet, the
+// same store the route's stack and environment leases use.
+func openClaimClient(root string) (claimClient, error) {
+	fleet := filepath.Join(root, "fleet")
+	if err := os.MkdirAll(fleet, 0700); err != nil {
+		return nil, fmt.Errorf("agent-log: claim store %s: %w", fleet, err)
 	}
-	target, err := filepath.Rel(filepath.Dir(l.link), l.leaf)
+	client, err := kudu.OpenSassaby(fleet, kudu.Options{})
 	if err != nil {
-		l.recordFailure()
-		return nil
+		return nil, fmt.Errorf("agent-log: claim store %s: %w", fleet, err)
 	}
-	if info, err := os.Lstat(l.link); err == nil {
-		switch {
-		case info.Mode()&os.ModeSymlink == 0:
-			return fmt.Errorf("%w: %s is not a link", ErrAgentLogClaim, l.link)
-		case !l.staleClaim():
-			return fmt.Errorf("%w: %s is held by a live instance", ErrAgentLogClaim, l.link)
-		default:
-			if err := os.Remove(l.link); err != nil {
-				return fmt.Errorf("%w: %v", ErrAgentLogClaim, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := client.Init(ctx); err != nil && !errors.Is(err, kudu.ErrAlreadyInitialized) {
+		return nil, fmt.Errorf("agent-log: init claim store %s: %w", fleet, err)
+	}
+	return client, nil
+}
+
+// claimResource is the Kudu resource this instance claims. The issue is the
+// mutual-exclusion unit; an observer claims a slot scoped to its own instance so
+// it can log beside a live worker.
+func (l *agentLog) claimResource() string {
+	resource := "agentlog:" + strings.ToLower(strings.TrimSpace(l.options.issueRef))
+	if l.options.observer {
+		sum := sha256.Sum256([]byte(l.options.instance))
+		resource += "#observer-" + hex.EncodeToString(sum[:])[:16]
+	}
+	return resource
+}
+
+// claimLock acquires the issue's agent-log lock. A refused live claim is the one
+// fatal agent-log outcome; Kudu's error names the holder.
+func (l *agentLog) claimLock() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	request := kudu.AcquireRequest{
+		Resources: []string{l.claimResource()},
+		Mode:      kudu.ModeLock,
+		Holder: kudu.HolderInput{
+			Producer: "blesbok",
+			Subject:  l.options.issueRef,
+			Run:      l.store.Run,
+			Instance: l.options.instance,
+			Labels: map[string]string{
+				"leaf":     l.leaf,
+				"step":     l.options.step,
+				"agent":    l.options.agent,
+				"observer": strconv.FormatBool(l.options.observer),
+			},
+		},
+		Purpose: "agent log",
+	}
+	grant, err := l.claim.Acquire(ctx, request)
+	if err != nil && errors.Is(err, kudu.ErrDenied) {
+		// A lock left by a crashed holder is reclaimed only with proof. A live
+		// holder on this host, or one on another host, has no proof here and
+		// stays refused.
+		var denied *kudu.DeniedError
+		if errors.As(err, &denied) {
+			for _, blocker := range denied.Blockers {
+				if blocker.Mode != kudu.ModeLock {
+					continue
+				}
+				evidence, ok := l.reclaimEvidence(blocker.Holder)
+				if !ok {
+					continue
+				}
+				request.Reclaim = &kudu.Reclaim{LeaseID: blocker.LeaseID, Evidence: evidence}
+				grant, err = l.claim.Acquire(ctx, request)
+				break
 			}
 		}
 	}
-	if err := os.Symlink(target, l.link); err != nil {
-		l.recordFailure()
-		return nil
+	if err != nil {
+		if errors.Is(err, kudu.ErrDenied) || errors.Is(err, kudu.ErrLockNotSuspect) {
+			return fmt.Errorf("%w: %v", ErrAgentLogClaim, err)
+		}
+		return fmt.Errorf("agent-log: claim %s: %w", l.claimResource(), err)
 	}
 	l.mu.Lock()
-	l.liveLink = true
+	l.claimID, l.claimToken = grant.Lease.ID, grant.Token
 	l.mu.Unlock()
 	return nil
 }
 
-// staleClaim reports whether the existing claim's target has stopped. An
-// unreadable or absent target is stale: a claim nobody can resolve is a claim
-// nobody is honouring. The owner record names the instance that took the claim,
-// so the liveness verdict read here is that instance's, not whichever instance
-// wrote the shared state last.
-func (l *agentLog) staleClaim() bool {
-	target := l.linkTarget()
-	if target == "" {
-		return true
+// reclaimEvidence is the proof this host can offer for a dead holder: a changed
+// boot, or a PID whose process is gone or reused. A holder on another host, a
+// live holder, and a record without a boot id are not proof.
+func (l *agentLog) reclaimEvidence(holder kudu.Holder) (kudu.Evidence, bool) {
+	self, err := modelrouter.ReadProducerIdentity(l.procRoot, os.Getpid())
+	if err != nil {
+		return kudu.Evidence{}, false
 	}
-	key := filepath.Base(l.link)
-	kind, instance, stateDir, host, pid := sessionClaimProcess(target, key)
-	if kind == "" {
-		// An older claim, or a claim whose session row has scrolled out of the
-		// tail. Fall back to the collection's last verdict; a claim that cannot
-		// name its instance must not be replaced while the leaf still looks live.
-		data, err := readTail(filepath.Join(target, "@liveness"))
-		if err != nil {
-			return true
+	if holder.Process.Host == "" || holder.Process.Host != l.store.Host() {
+		return kudu.Evidence{}, false
+	}
+	if holder.Process.BootID != "" && self.BootID != "" && holder.Process.BootID != self.BootID {
+		return kudu.Evidence{
+			Kind:   kudu.EvidenceBootChanged,
+			Detail: fmt.Sprintf("holder boot %s, this host is boot %s", holder.Process.BootID, self.BootID),
+		}, true
+	}
+	if holder.Process.BootID == "" || holder.Process.BootID != self.BootID ||
+		holder.Process.PID <= 0 || holder.Process.StartTicks == 0 {
+		return kudu.Evidence{}, false
+	}
+	current, err := modelrouter.ReadProducerIdentity(l.procRoot, holder.Process.PID)
+	if err != nil || current.StartTicks != holder.Process.StartTicks {
+		return kudu.Evidence{
+			Kind:   kudu.EvidenceProcessGone,
+			Detail: fmt.Sprintf("pid %d is gone on %s", holder.Process.PID, holder.Process.Host),
+		}, true
+	}
+	return kudu.Evidence{}, false
+}
+
+// claimHeld reports whether this writer still owns the lock. It is the ready
+// row's liveLink value.
+func (l *agentLog) claimHeld() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.claimID != "" && !l.claimLost
+}
+
+func (l *agentLog) markClaimLost(err error) {
+	l.mu.Lock()
+	if !l.claimLost {
+		l.claimLost, l.claimErr = true, err
+	}
+	l.mu.Unlock()
+}
+
+// claimGone reports an error that proves the lock is no longer this writer's.
+// A store that cannot be read is not proof of loss and is retried.
+func claimGone(err error) bool {
+	return errors.Is(err, kudu.ErrLeaseNotFound) ||
+		errors.Is(err, kudu.ErrLeaseExpired) ||
+		errors.Is(err, kudu.ErrTokenMismatch)
+}
+
+// verifyClaim is the writer's admission check. It runs before every write; a
+// suspect lock is renewed first, and a broken lock refuses the write for good.
+func (l *agentLog) verifyClaim() error {
+	l.mu.Lock()
+	id, token, lost := l.claimID, l.claimToken, l.claimLost
+	l.mu.Unlock()
+	if lost {
+		return errAgentLogClaimLost
+	}
+	if id == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := l.claim.Verify(ctx, kudu.VerifyRequest{LeaseID: id})
+	if err != nil {
+		if claimGone(err) {
+			l.markClaimLost(err)
+			return fmt.Errorf("%w: %v", errAgentLogClaimLost, err)
 		}
-		verdict := lastVerdict(data)
-		return verdict != "working" && verdict != "stalled"
+		return err
 	}
-	if kind == "stop" {
-		return true
+	if !result.Verified {
+		l.markClaimLost(errors.New(result.Reason))
+		return fmt.Errorf("%w: %s", errAgentLogClaimLost, result.Reason)
 	}
-	if instance == "" {
-		// A ready row that names no instance is not proof of death.
-		return false
-	}
-	if stateDir != "" {
-		// A v2 claim's liveness lives in state/liveness.json. The snapshot is
-		// shared by every instance on the issue, so only a row naming THIS
-		// instance can decide the claim; anything else is not evidence of death.
-		// The ready/bound row still proves the instance started, so a missing
-		// snapshot leaves the claim live.
-		row, ok := readLivenessSnapshot(filepath.Join(stateDir, "liveness.json"))
-		if !ok || row.Instance != instance {
-			// The snapshot cannot speak for this holder. Its session row can, but
-			// only from the host that wrote it: an instance that died before
-			// publishing would otherwise hold the leaf against every later step,
-			// while a pid that lives on another machine proves nothing here.
-			if claimHolderGone(l.procRoot, host, l.store.Host(), pid) {
-				return true
+	if result.Suspect {
+		if _, err := l.claim.Renew(ctx, kudu.RenewRequest{LeaseID: id, Token: token}); err != nil {
+			if claimGone(err) {
+				l.markClaimLost(err)
 			}
-			return false
-		}
-		return !livenessClaimLive(row, time.Now())
-	}
-	data, err := readTail(filepath.Join(target, "@liveness"))
-	if err != nil {
-		return true
-	}
-	verdict := lastInstanceVerdict(data, instance)
-	return verdict != "working" && verdict != "stalled"
-}
-
-// livenessSnapshot is the single JSON object state/liveness.json holds.
-type livenessSnapshot struct {
-	Instance string `json:"instance"`
-	Verdict  string `json:"verdict"`
-	TS       string `json:"ts"`
-}
-
-// claimLivenessStaleAfter is how old a working liveness snapshot may be before
-// it stops proving that its claim is live. The snapshot is written on a short
-// background cadence, so a much older one belongs to a process that stopped
-// without a stop row (a killed step) and must not pin the leaf's claim forever.
-const claimLivenessStaleAfter = 90 * time.Second
-
-// claimHolderGone reports whether a claim's session row proves its holder
-// stopped: the row named a pid, was written on this host, and /proc carries no
-// process with that pid. A pid from another host cannot be judged from this
-// host's table, and a row that names no pid proves nothing, so both stay live.
-// A pid that exists is alive by this test even if the number was recycled, which
-// keeps the rule the conservative one: only absence reaps.
-func claimHolderGone(procRoot, host, localHost string, pid int) bool {
-	if pid <= 0 || host == "" || localHost == "" || host != localHost {
-		return false
-	}
-	if procRoot == "" {
-		procRoot = "/proc"
-	}
-	_, err := os.Stat(filepath.Join(procRoot, strconv.Itoa(pid)))
-	return errors.Is(err, os.ErrNotExist)
-}
-
-// livenessClaimLive reports whether a snapshot still proves a live claim. A
-// terminal verdict is never live; a working or stalled verdict is live only
-// while its snapshot is fresh. A snapshot with no readable timestamp cannot
-// prove liveness.
-func livenessClaimLive(row livenessSnapshot, now time.Time) bool {
-	if row.Verdict != "working" && row.Verdict != "stalled" {
-		return false
-	}
-	stamp, err := time.Parse(time.RFC3339Nano, row.TS)
-	if err != nil {
-		return false
-	}
-	return now.Sub(stamp) <= claimLivenessStaleAfter
-}
-
-// readLivenessSnapshot reads a complete snapshot. A partial, absent or
-// unexpected file is not evidence: the caller treats it as unknown rather than
-// dead.
-func readLivenessSnapshot(path string) (livenessSnapshot, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return livenessSnapshot{}, false
-	}
-	var row livenessSnapshot
-	if json.Unmarshal(data, &row) != nil || row.Verdict == "" {
-		return livenessSnapshot{}, false
-	}
-	return row, true
-}
-
-// sessionClaim returns the newest session row written by the holder of one claim
-// key, including the storage block that says where its liveness lives. The
-// @session collection is shared by the worker and its observers, so the row is
-// selected by liveKey rather than by position.
-func sessionClaim(leaf, key string) (kind, instance, stateDir string) {
-	kind, instance, stateDir, _, _ = sessionClaimProcess(leaf, key)
-	return kind, instance, stateDir
-}
-
-// sessionClaimProcess is sessionClaim and the facts that can settle a claim the
-// snapshot cannot speak for: the pid the holder recorded, and the host that
-// recorded it. A pid is only meaningful on the machine whose table it came from,
-// so the host travels with it. An instance that binds and dies before publishing
-// has no snapshot of its own, and the shared file would keep its claim alive for
-// ever.
-func sessionClaimProcess(leaf, key string) (kind, instance, stateDir, host string, pid int) {
-	data, err := readTail(filepath.Join(leaf, "@session"))
-	if err != nil {
-		// An ordinary directory fixture writes the selector literally; a Sassaby
-		// mount serves the collection under `@session`. Both are the same file.
-		data, err = readTail(filepath.Join(leaf, "@session[_count]"))
-	}
-	if err != nil {
-		return "", "", "", "", 0
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	found := false
-	for index := len(lines) - 1; index >= 0; index-- {
-		var row struct {
-			Kind     string `json:"kind"`
-			Host     string `json:"host"`
-			LiveKey  string `json:"liveKey"`
-			Instance string `json:"instance"`
-			PID      int    `json:"pid"`
-			Storage  *struct {
-				StateDir string `json:"stateDir"`
-			} `json:"storage"`
-		}
-		if json.Unmarshal([]byte(strings.TrimSpace(lines[index])), &row) != nil || row.LiveKey != key {
-			continue
-		}
-		if !found {
-			// The kind, instance, host and pid come from the NEWEST row for this
-			// claim; the storage block may sit on an older ready row, because a
-			// bound row restates only the deferred facts.
-			kind, instance, host, pid, found = row.Kind, row.Instance, row.Host, row.PID, true
-		}
-		if row.Storage != nil && row.Storage.StateDir != "" {
-			return kind, instance, row.Storage.StateDir, host, pid
+			return err
 		}
 	}
-	return kind, instance, "", host, pid
+	return nil
 }
 
-// readTail reads the bounded end of a collection. Claim checks run at startup,
-// and the newest rows they need are at the end of a collection that grows for
-// the life of the issue.
-func readTail(path string) ([]byte, error) {
-	const window = 64 << 10
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
+// renewClaim is the lock heartbeat. It runs on the liveness cadence even when no
+// liveness row is emitted.
+func (l *agentLog) renewClaim() {
+	l.mu.Lock()
+	id, token, lost := l.claimID, l.claimToken, l.claimLost
+	l.mu.Unlock()
+	if lost || id == "" {
+		return
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := l.claim.Renew(ctx, kudu.RenewRequest{LeaseID: id, Token: token}); err != nil {
+		if claimGone(err) {
+			l.markClaimLost(err)
+			l.recordFailure()
+		}
 	}
-	start := info.Size() - window
-	if start < 0 {
-		start = 0
-	}
-	if _, err := file.Seek(start, io.SeekStart); err != nil {
-		return nil, err
-	}
-	return io.ReadAll(io.LimitReader(file, window))
 }
 
-func (l *agentLog) linkTarget() string {
-	current, err := os.Readlink(l.link)
-	if err != nil {
-		return ""
+// releaseClaim gives the lock back. A lock a successor already broke is not an
+// error: the token proves this writer may release it.
+func (l *agentLog) releaseClaim() {
+	l.mu.Lock()
+	id, token := l.claimID, l.claimToken
+	l.mu.Unlock()
+	if id == "" || l.claim == nil {
+		return
 	}
-	if !filepath.IsAbs(current) {
-		current = filepath.Join(filepath.Dir(l.link), current)
-	}
-	return filepath.Clean(current)
-}
-
-// lastVerdict reads the verdict of the last liveness row in a collection's
-// bytes.
-func lastVerdict(data []byte) string {
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	for index := len(lines) - 1; index >= 0; index-- {
-		var row struct {
-			Verdict string `json:"verdict"`
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, err := l.claim.Release(ctx, kudu.ReleaseRequest{LeaseID: id, Token: token}); err == nil || claimGone(err) {
+			l.mu.Lock()
+			l.claimID, l.claimToken = "", ""
+			l.mu.Unlock()
+			return
 		}
-		if json.Unmarshal([]byte(lines[index]), &row) == nil && row.Verdict != "" {
-			return row.Verdict
-		}
-	}
-	return ""
-}
-
-// lastInstanceVerdict reads the newest liveness row belonging to one instance.
-// A shared leaf interleaves instances; the newest row as a whole may belong to
-// an observer, so the claim must select by identity rather than by position.
-func lastInstanceVerdict(data []byte, instance string) string {
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	for index := len(lines) - 1; index >= 0; index-- {
-		var row struct {
-			Instance string `json:"instance"`
-			Verdict  string `json:"verdict"`
-		}
-		if json.Unmarshal([]byte(lines[index]), &row) != nil {
-			continue
-		}
-		if row.Instance == instance && row.Verdict != "" {
-			return row.Verdict
+		if attempt < 2 {
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	return ""
+	l.recordFailure()
 }
 
 // Stop marks the instance stopping, emits the stop row and releases the claim.
@@ -1661,7 +1641,7 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 		row := runstore.SessionStopRow{
 			RowHeader:   l.header(l.now()),
 			Kind:        "stop",
-			LiveKey:     filepath.Base(l.link),
+			LiveKey:     l.liveKey,
 			Reason:      reason,
 			ExitCode:    exitCode,
 			WallMs:      l.now().Sub(l.startedAt).Milliseconds(),
@@ -1672,14 +1652,7 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 		} else {
 			_ = l.emit("session", row)
 		}
-		if l.linkTarget() == l.leaf {
-			if err := os.Remove(l.link); err != nil {
-				l.recordFailure()
-			}
-		}
-		l.mu.Lock()
-		l.liveLink = false
-		l.mu.Unlock()
+		l.releaseClaim()
 	})
 }
 

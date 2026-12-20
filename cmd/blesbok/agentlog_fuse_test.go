@@ -13,13 +13,13 @@ package main
 //   - append through a `<file>[_count]` selector, which is how a collection stays
 //     ONE file for the life of a run;
 //   - the boundary selector a watchdog reads, `@liveness[_last].verdict`;
-//   - a RELATIVE symlink created and removed inside the mount, which is the live
-//     claim;
+//   - a Kudu lock acquired, renewed and released through the mount;
 //   - the digest invariant read back through the mount rather than off the source
 //     directory.
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/ayode-institute/blesbok/modelrouter"
+	"github.com/ayode-institute/kudu"
 )
 
 // startAgentLogMount starts one private Sassaby mount for this test. The
@@ -144,19 +145,32 @@ func TestAgentLogOnRealMount(t *testing.T) {
 	options.root = mount
 	options.leaf = filepath.Join(mount, "orchestrator", "00", "00", "00", "01", "orchestrator-00000001")
 	options.issueRef = "ayode-institute/orchestrator#1"
+	// The claim is the real one: the fleet's Kudu store under the mount, not the
+	// in-memory client the unit fixtures use.
+	options.claim = nil
 	log, err := openAgentLog(store, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock := time.Now()
 	log.now = func() time.Time { return clock }
-	// The claim exists, is RELATIVE, and resolves to this leaf.
-	target, err := os.Readlink(log.link)
-	if err != nil || filepath.IsAbs(target) {
-		t.Fatalf("claim link = %q (%v), want a relative link", target, err)
+	client, ok := log.claim.(*kudu.Client)
+	if !ok {
+		t.Fatalf("claim client is %T", log.claim)
 	}
-	if resolved := filepath.Join(filepath.Dir(log.link), target); filepath.Clean(resolved) != log.leaf {
-		t.Fatalf("claim resolves to %q, want %q", resolved, log.leaf)
+	if !log.claimHeld() || log.claimID == "" {
+		t.Fatal("the worker holds no lock")
+	}
+	held, err := client.Status(context.Background(), kudu.StatusRequest{Resources: []string{log.claimResource()}})
+	if err != nil || len(held.Leases) != 1 || held.Leases[0].Holder.Producer != "blesbok" {
+		t.Fatalf("claim status = %+v (%v), want one blesbok lock", held.Leases, err)
+	}
+	// A second worker on the same issue is refused by the same store.
+	secondOptions := options
+	secondOptions.instance = "second-worker"
+	secondOptions.claim = nil
+	if _, err := openAgentLog(store, secondOptions); !errors.Is(err, ErrAgentLogClaim) {
+		t.Fatalf("a live claim was taken: %v", err)
 	}
 	if err := log.ready(); err != nil {
 		t.Fatal(err)
@@ -222,10 +236,11 @@ func TestAgentLogOnRealMount(t *testing.T) {
 	if cited != hex.EncodeToString(sum[:]) {
 		t.Fatalf("row cites %s, journal data digest is %s", cited, hex.EncodeToString(sum[:]))
 	}
-	// Stop: the claim is removed and the stop row is the session's last.
+	// Stop: the lock is released and the stop row is the session's last.
 	log.Stop("test", 0)
-	if _, err := os.Lstat(log.link); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stop left the claim behind: %v", err)
+	released, err := client.Status(context.Background(), kudu.StatusRequest{Resources: []string{log.claimResource()}})
+	if err != nil || len(released.Leases) != 0 {
+		t.Fatalf("stop left the claim behind: %+v (%v)", released.Leases, err)
 	}
 	if kind := string(mountedRow(t, filepath.Join(leaf, "@session[_last]"))["kind"]); kind != `"stop"` {
 		t.Fatalf("@session[_last].kind after stop = %s", kind)

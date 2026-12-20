@@ -422,7 +422,7 @@ must be separate from the mount. Do not edit its files while mounted.
 │                   └── s<letters>.bin  append-only redacted payload segments
 ├── sassaby/                          live FUSE mount: agent-log leaf only
 │   ├── _live/                        the run writer's live leaf link
-│   ├── _locks/                       the agent log's live claim
+│   ├── fleet/_leases/                the agent log's Kudu lock (and route leases)
 │   └── <project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/
 │       └── @session                  ready/bound/stop identity rows
 └── sassabystore/                     Sassaby-managed physical backing files
@@ -760,16 +760,21 @@ ABSENT until a tool-lifecycle feed exists: its absence is stated, never
 zero-filled, and the verdict never depends on it. The idle timeout is
 `-agent-idle-timeout` (default 20 m).
 
-The agent log's claim `<root>/_locks/<project>-<8 digits>` is one relative
-symlink naming the leaf currently serving that issue. A claim whose target is
-still working refuses a launch — the only agent-log failure that does — while a
-stopped or dead claim is replaced. The board's `_live` link is the run writer's
-(Hartebeest); the claim is an internal lock and cannot overwrite it. In v2 the claim reads `state/liveness.json` through the ready row's
-`storage.stateDir`; a snapshot naming a different instance is not evidence of
-death, and a missing snapshot leaves a started claim live. A legacy claim reads
-the leaf's `@liveness`. Every other publish failure is counted: it appears as
-`logFailures` in the next liveness snapshot (or legacy row) and in the stop row,
-and it never aborts a model call.
+The agent log's claim is a **Kudu lock** in the fleet's store at
+`<root>/fleet`, on the resource `agentlog:<owner>/<repository>#<issue>`. An
+observer claims `#observer-<digest>` instead, scoped to its own instance, so it
+can log beside a live worker. The gateway acquires the lock before the router
+starts, renews it on the 10 s tick, verifies it before **every** write, and
+releases it on stop. A lock a successor has broken refuses every later write:
+the old writer cannot append to the log after its claim was taken. A suspect
+lock still holds, and the writer renews before writing. A **live** holder
+refuses a launch — the only agent-log failure that does — and Kudu's error names
+the holder. A crashed holder's lock is reclaimed by the next instance with
+verified same-host proof (a changed boot, or a PID that is gone or reused); a
+holder on another host, or one whose proof cannot be verified, stays refused.
+Every other publish failure is counted: it appears as `logFailures` in the next
+liveness snapshot (or legacy row) and in the stop row, and it never aborts a
+model call.
 
 A row is journaled marked (`"unprojected": true`) before it is published, so the
 raw capture stays complete while no run-tree collection is derived from it, live
