@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "enabled": false,
+  "provider": "github",
+  "hook": {
+    "program": ".agents/board/enqueue-transition.sh",
+    "timeoutSeconds": 30
+  },
+  "project": {
+    "owner": "ayode-institute",
+    "number": 8,
+    "id": "PVT_kwDOCk-5us4AxOzv",
+    "statusFieldId": "PVTSSF_lADOCk-5us4AxOzvzgnYGEs",
+    "statusOptions": {
+      "Backlog (Unrefined)": "e50d1791",
+      "Backlog (Ready)": "79906d22",
+      "Sprint Selected": "ea74fd5d",
+      "Development": "7bca45d4",
+      "Ready for Code Review": "ff06a38d",
+      "Code Review": "52be3482",
+      "Ready for Development Deployment": "aeef42cd",
+      "Deployed to Development": "caf87846",
+      "QA (Development)": "0b7251b8",
+      "Ready for Production Deployment": "9d88e19f",
+      "Deployed to Production": "98236657",
+      "QA (Production)": "634cf6b5",
+      "Closed": "0adba2e2"
+    }
+  },
+  "entrainedLabel": "proc-Entrained",
+  "edges": {
+    "planned->plan-reviewed": {
+      "status": "Sprint Selected",
+      "entrained": "add"
+    },
+    "plan-reviewed->planned": {
+      "status": "Sprint Selected"
+    },
+    "plan-reviewed->implemented": {
+      "status": "Development"
+    },
+    "implemented->reviewed": {
+      "status": "Ready for Code Review"
+    },
+    "implemented->planned": {
+      "status": "Sprint Selected"
+    },
+    "reviewed->merged": {
+      "status": "Ready for Development Deployment"
+    },
+    "reviewed->implemented": {
+      "status": "Development"
+    },
+    "merged->succeeded": {}
+  },
+  "stops": {
+    "removeEntrainedLabel": true,
+    "terminalStates": [
+      "needs-human"
+    ]
+  }
+}
