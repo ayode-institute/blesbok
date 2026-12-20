@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "enabled": false,
+  "enabled": true,
   "provider": "github",
   "hook": {
     "program": ".agents/board/enqueue-transition.sh",
