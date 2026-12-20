@@ -44,15 +44,15 @@ var promptCacheProviderTable = []promptCacheProvider{
 	{id: "openrouter", baseURL: "https://openrouter.ai/api/v1"},
 }
 
-// rosterModels reads the model ids from this repository's own agents.json, so a
+// rosterModels reads the model ids from the example configuration, so a
 // test that claims a "roster model" is traceable to the roster rather than to an
 // invented literal. An Anthropic-served id is required because the breakpoint gate
 // is keyed on that prefix, and a non-Anthropic id proves the gate excludes it.
 func rosterModels(t *testing.T) (anthropicID, nonAnthropicID string) {
 	t.Helper()
-	raw, err := os.ReadFile("../agents.json")
+	raw, err := os.ReadFile("../examples/agents.json")
 	if err != nil {
-		t.Fatalf("read agents.json: %v", err)
+		t.Fatalf("read examples/agents.json: %v", err)
 	}
 	var doc struct {
 		Providers map[string]struct {
@@ -62,7 +62,7 @@ func rosterModels(t *testing.T) (anthropicID, nonAnthropicID string) {
 		} `json:"providers"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("parse agents.json: %v", err)
+		t.Fatalf("parse examples/agents.json: %v", err)
 	}
 	providers := make([]string, 0, len(doc.Providers))
 	for name := range doc.Providers {
@@ -99,15 +99,15 @@ func rosterModels(t *testing.T) (anthropicID, nonAnthropicID string) {
 // TestPromptCacheProviderTableCoversEveryConfiguredProvider keeps the coverage
 // table honest against the roster that actually ships.
 func TestPromptCacheProviderTableCoversEveryConfiguredProvider(t *testing.T) {
-	raw, err := os.ReadFile("../agents.json")
+	raw, err := os.ReadFile("../examples/agents.json")
 	if err != nil {
-		t.Fatalf("read agents.json: %v", err)
+		t.Fatalf("read examples/agents.json: %v", err)
 	}
 	var roster struct {
 		Providers map[string]json.RawMessage `json:"providers"`
 	}
 	if err := json.Unmarshal(raw, &roster); err != nil {
-		t.Fatalf("parse agents.json: %v", err)
+		t.Fatalf("parse examples/agents.json: %v", err)
 	}
 	covered := make(map[string]bool, len(promptCacheProviderTable))
 	for _, provider := range promptCacheProviderTable {

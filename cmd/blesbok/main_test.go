@@ -1187,7 +1187,7 @@ func TestStandaloneCustomRoleResolution(t *testing.T) {
 	t.Setenv("MODELROUTER_NO_SERVICE_BROKER", "1")
 	t.Setenv("MODELROUTER_COOLDOWN_FILE", "")
 	t.Setenv("AI_GATEWAY_API_KEY", "synthetic-test-key")
-	if err := run([]string{"-config", "../../agents.json", "-resolve-choice", "-role", "assistant", "-format", "json"}); err != nil {
+	if err := run([]string{"-config", "../../examples/agents.json", "-resolve-choice", "-role", "assistant", "-format", "json"}); err != nil {
 		t.Fatalf("standalone role resolution: %v", err)
 	}
 }

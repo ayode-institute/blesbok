@@ -80,7 +80,7 @@ To exercise a real temporary Sassaby mount and replay (unmounted by the test), r
 
 ## Configure
 
-`agents.json` is an illustrative two-provider configuration with one role,
+`examples/agents.json` is an illustrative two-provider configuration with one role,
 `assistant`. Its model IDs and context windows come from historical test fixtures;
 update them against your providers' current catalogs before live use. Model names
 in tests are regression data, not availability promises.
@@ -123,8 +123,8 @@ Mount the structured store as described in [Run storage](#run-storage-and-direct
 then validate the exact configuration against live provider catalogs and launch:
 
 ```sh
-./bin/validate-models -config agents.json -report .build/model-validation-report.json
-./bin/blesbok -config agents.json -listen 127.0.0.1:8080 \
+./bin/validate-models -config examples/agents.json -report .build/model-validation-report.json
+./bin/blesbok -config examples/agents.json -listen 127.0.0.1:8080 \
   -report .build/model-validation-report.json \
   --instructions examples/instructions/manifest.json
 ```
@@ -179,7 +179,7 @@ provenance, never interpreted here: one to eight `/`-separated levels, each
 Resolve a configured role without calling an inference provider:
 
 ```sh
-./bin/blesbok -config agents.json -resolve-choice -role assistant -format json
+./bin/blesbok -config examples/agents.json -resolve-choice -role assistant -format json
 ```
 
 `MODELROUTER_*` names and the `modelrouter/role/profile` resolver namespace are
@@ -571,7 +571,7 @@ so another process can receive this run's evidence without reading this host's
 disk:
 
 ```sh
-./bin/blesbok -config agents.json ... \
+./bin/blesbok -config examples/agents.json ... \
   -record-sink https://collector.example/records \
   -record-sink-token-env COLLECTOR_TOKEN
 ```
@@ -627,7 +627,7 @@ state and log directories. A launch that names neither keeps the legacy
 four-collection leaf.
 
 ```sh
-./bin/blesbok -config agents.json -instructions manifest.json ... \
+./bin/blesbok -config examples/agents.json -instructions manifest.json ... \
   -agent-leaf /mnt/sassaby/orchestrator/00/00/00/01/orchestrator-00001491 \
   -agent-issue-ref ayode-institute/orchestrator#1491 \
   -agent-issue 1491 -agent-instance instance-7 -agent-role agent-reviewer \

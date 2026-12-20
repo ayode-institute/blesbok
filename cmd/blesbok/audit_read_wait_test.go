@@ -67,7 +67,7 @@ func TestAuditedStreamReadWaitExcludesLocalPersistence(t *testing.T) {
 				w.(http.Flusher).Flush()
 			}))
 			defer provider.Close()
-			cfg, err := modelrouter.LoadFile("../../agents.json")
+			cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 			if err != nil {
 				t.Fatal(err)
 			}
