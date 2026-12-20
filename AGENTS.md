@@ -33,6 +33,10 @@ the state machine is [.agents/machine.json](.agents/machine.json); this
 repository's layout, commands and prerequisites are
 [.agents/repository.md](.agents/repository.md).
 
+Optional board automation is project-owned under
+[.agents/board/](.agents/board/); it is disabled unless `transition-map.json`
+sets `enabled: true`.
+
 - A plan names its files, its proof and its non-goals. A plan that cannot name
   its proof is refused.
 - `make check` green is the floor, not the proof: a behaviour change needs a test

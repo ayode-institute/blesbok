@@ -1,0 +1,9 @@
+[
+  {
+    "kind": "board-transition-blesbok",
+    "program": ".agents/board/transition-adaptor.py",
+    "ttlSeconds": 120,
+    "maxAttempts": 5,
+    "env": ["GH_CONFIG_DIR=/home/david-ben-yaakov/.config/gh"]
+  }
+]
