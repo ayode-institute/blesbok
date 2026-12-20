@@ -16,16 +16,28 @@ promise; it advances on the named artifact.
 The machine in `machine.json` is the authority for the edges. This file explains
 what the artifacts mean and what a reviewer may conclude from them.
 
+The only terminal states are `succeeded` and `needs-human`. A successful walk
+ends at `succeeded`; an outcome that needs an operator decision ends at
+`needs-human`. `merged` is a step, never a terminal.
+
 ## The steps
 
 | State | Role | Produces | Moves to |
 |---|---|---|---|
-| `planned` | planner | `plan.accepted` | `plan-reviewed`, `abandoned` |
-| `plan-reviewed` | plan-reviewer | `plan-review.verdict` | `implemented`, `planned`, `abandoned` |
-| `implemented` | implementer | `change.checkpointed` | `reviewed` |
-| `reviewed` | reviewer | `change-review.verdict` | `merged`, `implemented`, `abandoned` |
-| `merged` | merger | `change.merged` | terminal |
-| `abandoned` | — | `work.abandoned` | terminal |
+| `planned` | planner | `plan.accepted` | `plan-reviewed`, `needs-human` |
+| `plan-reviewed` | plan-reviewer | `plan-review.verdict` | `implemented`, `planned`, `needs-human` |
+| `implemented` | implementer | `change.checkpointed` | `reviewed`, `planned`, `needs-human` |
+| `reviewed` | reviewer | `change-review.verdict` | `merged`, `implemented`, `needs-human` |
+| `merged` | merger | `change.merged` | `succeeded`, `needs-human` |
+| `succeeded` | — | `route.succeeded` | terminal |
+| `needs-human` | — | `work.needs-human` | terminal |
+
+## 0. Route planning
+
+The repository-owned `route-planner` turns the operator request into a route
+through `machine.json`. It reads the machine, the agents and roles, this
+workflow and `repository.md`. It never acts in a step. Its route starts at
+`planned`; the five steps below are the walk it plans.
 
 ## 1. Plan
 
@@ -85,8 +97,9 @@ with the repository's convention, verify that `main` contains it, and delete the
 branch.
 
 The artifact is `change.merged` with `status` `merged` or `refused` and the
-commit. Never force-push `main`, never merge an unapproved head, and never merge
-onto a base you did not read.
+commit. A `merged` status moves the route to `succeeded`; a `refused` status
+moves it to `needs-human`. Never force-push `main`, never merge an unapproved
+head, and never merge onto a base you did not read.
 
 ## Definition of done
 
