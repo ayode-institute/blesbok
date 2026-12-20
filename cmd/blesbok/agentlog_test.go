@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/ayode-institute/blesbok/modelrouter"
 	"github.com/ayode-institute/blesbok/runstore"
+	"github.com/ayode-institute/kudu"
 )
 
 func agentIdentity(b []byte) ([]byte, error) { return b, nil }
@@ -47,6 +49,7 @@ func agentLogFixture(t *testing.T) (agentLogOptions, *runstore.Store) {
 		agent: "agent-reviewer",
 		pid:   4242, idleTimeout: 20 * time.Minute, instructions: instructions, readyFile: readyFile,
 		envNames: []string{"MODELROUTER_AUTH_TOKEN"},
+		claim:    testClaimClient(t),
 	}, store
 }
 
@@ -58,6 +61,21 @@ func openFixture(t *testing.T) (*agentLog, *runstore.Store) {
 		t.Fatal(err)
 	}
 	return log, store
+}
+
+// agentLogFixtureFor opens a second instance against the same mount, leaf and
+// claim client as one already opened.
+func agentLogFixtureFor(t *testing.T, previous *agentLog) (agentLogOptions, *runstore.Store) {
+	t.Helper()
+	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	options := previous.options
+	options.root = previous.root
+	options.leaf = previous.leaf
+	return options, store
 }
 
 // leafRows reads one collection file the way the mount stores it: canonical rows,
@@ -294,103 +312,54 @@ func TestAgentLogLivenessStatesAndVerdicts(t *testing.T) {
 	}
 }
 
-// F9: the claim matrix. One relative link while ready, none when stopped, a live
-// claim refused, a stale one replaced, and link I/O failure counted.
-func TestAgentLogLiveClaimMatrix(t *testing.T) {
+// F9: the claim. A worker holds the issue's Kudu lock; a second worker is
+// refused while it lives, and the lock is released on stop. The old relative
+// symlink under _locks is gone.
+func TestAgentLogClaimIsAKuduLock(t *testing.T) {
 	log, _ := openFixture(t)
-	link := log.link
-	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("claim is not a link: %v", err)
+	if log.claimID == "" || !log.claimHeld() {
+		t.Fatal("the worker holds no lock")
 	}
-	target, err := os.Readlink(link)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(log.root, "_locks")); !os.IsNotExist(err) {
+		t.Fatalf("the symlink claim directory still exists: %v", err)
 	}
-	if filepath.IsAbs(target) {
-		t.Fatalf("claim target %q is absolute; the link must be relative", target)
-	}
-	if resolved := filepath.Join(filepath.Dir(link), target); filepath.Clean(resolved) != log.leaf {
-		t.Fatalf("claim resolves to %q, want %q", resolved, log.leaf)
-	}
-	log.Stop("test", 0)
-	if _, err := os.Lstat(link); !os.IsNotExist(err) {
-		t.Fatalf("stop left the claim behind: %v", err)
-	}
-	// A STOPPED claim is stale and is replaced.
-	stopped := writeClaimTarget(t, log, `{"verdict":"dead"}`)
 	options, store := agentLogFixtureFor(t, log)
-	second, err := openAgentLog(store, options)
-	if err != nil {
-		t.Fatalf("a stale claim was not replaceable: %v", err)
-	}
-	second.Stop("test", 0)
-	_ = stopped
-	// A LIVE claim is refused, and refusing is the ONE fatal agent-log outcome.
-	writeClaimTarget(t, log, `{"verdict":"working"}`)
-	options, store = agentLogFixtureFor(t, log)
-	if _, err = openAgentLog(store, options); !errors.Is(err, ErrAgentLogClaim) {
+	if _, err := openAgentLog(store, options); !errors.Is(err, ErrAgentLogClaim) {
 		t.Fatalf("a live claim was taken: %v", err)
 	}
-	// Link I/O failure: the live directory cannot be created.
-	options, store = agentLogFixtureFor(t, log)
-	if err := os.RemoveAll(filepath.Join(log.root, "_locks")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(log.root, "_locks"), []byte("not a directory"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	failed, err := openAgentLog(store, options)
+	log.Stop("test", 0)
+	second, err := openAgentLog(store, options)
 	if err != nil {
-		t.Fatalf("link I/O failure refused the launch: %v", err)
+		t.Fatalf("a released claim was not replaceable: %v", err)
 	}
-	if failed.Failures() == 0 {
-		t.Fatal("link I/O failure was not counted")
-	}
-	if failed.liveLink {
-		t.Fatal("liveLink is true after a link I/O failure")
-	}
+	second.Stop("test", 0)
 }
 
-// writeClaimTarget plants a claim pointing at a leaf whose last liveness row has
-// the given verdict.
-func writeClaimTarget(t *testing.T, log *agentLog, row string) string {
-	t.Helper()
-	target := filepath.Join(log.root, "other", "00", "00", "00", "09", "other-00000009")
-	if err := os.MkdirAll(target, 0700); err != nil {
-		t.Fatal(err)
+// A broken lock refuses every later write: the old writer cannot append to the
+// log after a successor has taken it.
+func TestBrokenClaimRefusesWrites(t *testing.T) {
+	log, _ := openFixture(t)
+	client, ok := log.claim.(*kudu.Client)
+	if !ok {
+		t.Fatalf("claim client is %T", log.claim)
 	}
-	if err := os.WriteFile(filepath.Join(target, "@liveness"), []byte(row+"\n"), 0600); err != nil {
-		t.Fatal(err)
+	if _, err := client.Break(context.Background(), kudu.BreakRequest{
+		LeaseID:  log.claimID,
+		Evidence: kudu.Evidence{Kind: kudu.EvidenceOperator, Detail: "test"},
+		By:       kudu.HolderInput{Producer: "test-operator"},
+	}); err != nil {
+		t.Fatalf("break: %v", err)
 	}
-	if err := os.RemoveAll(filepath.Join(log.root, "_locks")); err != nil {
-		t.Fatal(err)
+	before := log.Failures()
+	if err := log.emit("provider", map[string]string{"kind": "delta"}); !errors.Is(err, errAgentLogClaimLost) {
+		t.Fatalf("write after break = %v, want claim lost", err)
 	}
-	if err := os.MkdirAll(filepath.Join(log.root, "_locks"), 0700); err != nil {
-		t.Fatal(err)
+	if log.Failures() != before+1 {
+		t.Fatalf("failures = %d, want %d", log.Failures(), before+1)
 	}
-	relative, err := filepath.Rel(filepath.Join(log.root, "_locks"), target)
-	if err != nil {
-		t.Fatal(err)
+	if !log.claimLost {
+		t.Fatal("the writer did not record the lost claim")
 	}
-	if err := os.Symlink(relative, log.link); err != nil {
-		t.Fatal(err)
-	}
-	return target
-}
-
-// agentLogFixtureFor reuses an existing instance's mount and leaf, which is
-// exactly the contention case: a second instance for the SAME issue.
-func agentLogFixtureFor(t *testing.T, previous *agentLog) (agentLogOptions, *runstore.Store) {
-	t.Helper()
-	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	options := previous.options
-	options.root = previous.root
-	options.leaf = previous.leaf
-	return options, store
 }
 
 // F8b: a lost write is counted and never aborts the call.
@@ -1222,4 +1191,46 @@ func TestSummaryCarriesCostAndCachedUsage(t *testing.T) {
 		unpriced[0].Prompt != 10 || unpriced[0].Completion != 5 {
 		t.Fatalf("unpriced = %+v", unpriced)
 	}
+}
+
+// A crash leaves the lock held by a process that is gone. The next instance
+// offers verified same-host proof and reclaims it at once; a live holder is
+// still refused (TestAgentLogClaimIsAKuduLock).
+func TestDeadHolderIsReclaimed(t *testing.T) {
+	options, store := agentLogFixture(t)
+	client, ok := options.claim.(*kudu.Client)
+	if !ok {
+		t.Fatalf("claim client is %T", options.claim)
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := modelrouter.ReadProducerIdentity("", os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead, err := client.Acquire(context.Background(), kudu.AcquireRequest{
+		Resources: []string{"agentlog:ayode-institute/blesbok#1"},
+		Mode:      kudu.ModeLock,
+		Holder: kudu.HolderInput{Producer: "dead-blesbok", Process: &kudu.Process{
+			Host: host, PID: 1073741824, BootID: self.BootID, StartTicks: 1,
+		}},
+		Purpose: "agent log",
+	})
+	if err != nil {
+		t.Fatalf("dead holder acquire: %v", err)
+	}
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatalf("reclaim of a dead holder: %v", err)
+	}
+	if log.claimID == dead.Lease.ID {
+		t.Fatal("reclaim returned the dead lock")
+	}
+	status, err := client.Status(context.Background(), kudu.StatusRequest{LeaseID: dead.Lease.ID})
+	if err != nil || len(status.Leases) != 0 {
+		t.Fatalf("dead lock still listed: %+v (%v)", status.Leases, err)
+	}
+	log.Stop("test", 0)
 }

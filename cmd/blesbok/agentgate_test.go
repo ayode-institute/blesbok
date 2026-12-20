@@ -15,7 +15,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -125,21 +124,11 @@ func TestDeferredAgentIdentityRefusesAChangedProcess(t *testing.T) {
 	}
 }
 
-// An observer may log beside a live worker on the same leaf, while the worker's
-// single slot still refuses a second worker. The liveness row names the
-// instance, so each side's claim reads its own verdict.
+// An observer may log beside a live worker on the same leaf: the worker holds
+// agentlog:<issue>, the observer holds a slot keyed by its own instance. The
+// worker slot still refuses a second worker.
 func TestObserverClaimSharesTheLeafWithALiveWorker(t *testing.T) {
 	worker, _ := openFixture(t)
-	if err := os.MkdirAll(worker.leaf, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(worker.leaf+"/@liveness", []byte(`{"instance":"instance-fixture","verdict":"working"}`+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if lastInstanceVerdict(mustRead(t, worker.leaf, "@liveness"), worker.options.instance) != "working" {
-		t.Fatal("the worker's liveness row is not attributable to its instance")
-	}
-
 	observerOptions, observerStore := agentLogFixtureFor(t, worker)
 	observerOptions.instance = "observer-fixture"
 	observerOptions.observer = true
@@ -147,18 +136,12 @@ func TestObserverClaimSharesTheLeafWithALiveWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an observer was refused beside a live worker: %v", err)
 	}
-	if observer.link == worker.link {
-		t.Fatal("the observer took the worker's claim slot")
+	if observer.claimResource() == worker.claimResource() {
+		t.Fatal("the observer took the worker's lock resource")
 	}
-	if !observer.liveLink {
-		t.Fatal("the observer has no live claim")
+	if !observer.claimHeld() || !worker.claimHeld() {
+		t.Fatal("an instance does not hold its lock")
 	}
-	// The observer's own liveness makes its slot live for the duplicate check.
-	if err := os.WriteFile(worker.leaf+"/@liveness", append(mustRead(t, worker.leaf, "@liveness"),
-		[]byte(`{"instance":"observer-fixture","verdict":"working"}`+"\n")...), 0600); err != nil {
-		t.Fatal(err)
-	}
-
 	// The worker slot still refuses a second worker.
 	secondOptions, secondStore := agentLogFixtureFor(t, worker)
 	if _, err := openAgentLog(secondStore, secondOptions); !errors.Is(err, ErrAgentLogClaim) {
@@ -171,35 +154,8 @@ func TestObserverClaimSharesTheLeafWithALiveWorker(t *testing.T) {
 	if _, err := openAgentLog(sameStore, sameOptions); !errors.Is(err, ErrAgentLogClaim) {
 		t.Fatalf("the same observer instance was accepted twice: %v", err)
 	}
-
 	observer.Stop("test", 0)
 	worker.Stop("test", 0)
-}
-
-func mustRead(t *testing.T, leaf, collection string) []byte {
-	t.Helper()
-	body, err := os.ReadFile(leaf + "/" + collection)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return body
-}
-
-// A stale worker claim is judged by the owner instance's verdict, not by
-// whichever instance wrote the shared liveness collection last.
-func TestStaleClaimReadsTheOwnerInstance(t *testing.T) {
-	rows := `{"instance":"worker-A","verdict":"dead"}
-{"instance":"observer-B","verdict":"working"}
-`
-	if got := lastInstanceVerdict([]byte(rows), "worker-A"); got != "dead" {
-		t.Fatalf("worker verdict = %q", got)
-	}
-	if got := lastInstanceVerdict([]byte(rows), "observer-B"); got != "working" {
-		t.Fatalf("observer verdict = %q", got)
-	}
-	if got := lastInstanceVerdict([]byte(rows), "missing"); got != "" {
-		t.Fatalf("a missing instance produced %q", got)
-	}
 }
 
 // The closed gateway answers only the declaration route until the identity is
@@ -318,84 +274,5 @@ func TestAgentLogLaunchRequiresACanonicalIssueRef(t *testing.T) {
 	options.issueRef = "ayode-institute/blesbok#1"
 	if err := options.validate(); err != nil {
 		t.Fatalf("a canonical issue ref was refused: %v", err)
-	}
-}
-
-// A working snapshot only proves a live claim while it is fresh. A dead step
-// leaves its last working snapshot behind; that must not pin the leaf.
-func TestLivenessClaimNeedsAFreshSnapshot(t *testing.T) {
-	now := time.Date(2026, 12, 9, 2, 30, 0, 0, time.UTC)
-	fresh := livenessSnapshot{Instance: "worker-A", Verdict: "working", TS: now.Add(-10 * time.Second).Format(time.RFC3339Nano)}
-	if !livenessClaimLive(fresh, now) {
-		t.Fatal("a fresh working snapshot was treated as dead")
-	}
-	old := livenessSnapshot{Instance: "worker-A", Verdict: "working", TS: now.Add(-5 * time.Minute).Format(time.RFC3339Nano)}
-	if livenessClaimLive(old, now) {
-		t.Fatal("a five-minute-old working snapshot was treated as live")
-	}
-	stopped := livenessSnapshot{Instance: "worker-A", Verdict: "dead", TS: now.Format(time.RFC3339Nano)}
-	if livenessClaimLive(stopped, now) {
-		t.Fatal("a terminal verdict was treated as live")
-	}
-	noStamp := livenessSnapshot{Instance: "worker-A", Verdict: "working"}
-	if livenessClaimLive(noStamp, now) {
-		t.Fatal("a snapshot without a timestamp was treated as live")
-	}
-}
-
-// A holder that bound the claim and died before publishing state/liveness.json
-// leaves only its session row: the pid it recorded is the one fact that can
-// settle the claim. A pid is only meaningful on the host whose process table
-// carries it, so the row's host decides whether this machine may look at all.
-// The pid absent from this host's table releases the claim; a pid still present,
-// a row written by another host, and a row that names no pid all stay live.
-func TestStaleClaimReapsADeadHolderOnlyOnTheHostThatWroteIt(t *testing.T) {
-	log, _ := openFixture(t)
-	log.procRoot = t.TempDir()
-	// A process the fake table says is running (the claim must survive it).
-	if err := os.Mkdir(filepath.Join(log.procRoot, "4242"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	target := writeClaimTarget(t, log, `{"verdict":"working"}`)
-	if err := os.Remove(filepath.Join(target, "@liveness")); err != nil {
-		t.Fatal(err)
-	}
-	key := filepath.Base(log.link)
-	writeSessionRows := func(host string, pid int) {
-		t.Helper()
-		// No liveness.json: the snapshot cannot speak for this holder.
-		stateDir := t.TempDir()
-		header := `"v":1,"ts":"2026-12-14T00:00:00Z","issue":"ayode-institute/blesbok#1",` +
-			`"run":"run-fixture","host":"` + host + `","step":"planned-13",` +
-			`"instance":"dead-instance","agent":"agent-reviewer"`
-		ready := `{` + header + `,"kind":"ready","pid":` + strconv.Itoa(pid) +
-			`,"liveKey":"` + key + `","storage":{"stateDir":"` + stateDir + `"}}`
-		bound := `{` + header + `,"kind":"bound","pid":` + strconv.Itoa(pid) +
-			`,"liveKey":"` + key + `"}`
-		if err := os.WriteFile(filepath.Join(target, "@session[_count]"), []byte(ready+"\n"+bound+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// The holder ran here and its pid is gone: stale.
-	writeSessionRows(log.store.Host(), 4243)
-	if !log.staleClaim() {
-		t.Fatal("a dead holder's claim was not released on its own host")
-	}
-	// The same row read here, but written by another host: this table cannot
-	// speak for a pid elsewhere, so the claim stays live.
-	writeSessionRows("another-host.example", 4243)
-	if log.staleClaim() {
-		t.Fatal("a claim written by another host was released from this one")
-	}
-	// The pid still runs here: live.
-	writeSessionRows(log.store.Host(), 4242)
-	if log.staleClaim() {
-		t.Fatal("a running holder's claim was released")
-	}
-	// No pid recorded: nothing proves death, so live.
-	writeSessionRows(log.store.Host(), 0)
-	if log.staleClaim() {
-		t.Fatal("a claim with no pid was released")
 	}
 }
