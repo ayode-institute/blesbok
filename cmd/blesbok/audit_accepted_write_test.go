@@ -129,7 +129,7 @@ func TestAuditedWriteThenFlushFailureRetainsBothCauses(t *testing.T) {
 		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer provider.Close()
-	cfg, err := modelrouter.LoadFile("../../agents.json")
+	cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 	if err != nil {
 		t.Fatal(err)
 	}

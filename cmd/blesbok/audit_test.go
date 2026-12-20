@@ -60,7 +60,7 @@ func allEvidence(t *testing.T, root string) string {
 	return result.String()
 }
 func TestRequiredInstructions(t *testing.T) {
-	e := run([]string{"-config", "../../agents.json"})
+	e := run([]string{"-config", "../../examples/agents.json"})
 	if e == nil || !strings.Contains(e.Error(), "-instructions") {
 		t.Fatalf("missing instructions not refused: %v", e)
 	}
@@ -185,7 +185,7 @@ func TestDurableSinkBypassesLegacyPayloadLimit(t *testing.T) {
 	}
 }
 func TestDefaultTransportCanBeDecorated(t *testing.T) {
-	cfg, e := modelrouter.LoadFile("../../agents.json")
+	cfg, e := modelrouter.LoadFile("../../examples/agents.json")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -204,7 +204,7 @@ func TestDefaultTransportCanBeDecorated(t *testing.T) {
 
 func TestDurableRunLifecycle(t *testing.T) {
 	mount := lifecycleTestMount(t)
-	cfg, err := modelrouter.LoadFile("../../agents.json")
+	cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func TestAuditedStreamFlushFailureReachesHTTPHandler(t *testing.T) {
 				io.WriteString(w, "data: [DONE]\n\n")
 			}))
 			defer provider.Close()
-			cfg, err := modelrouter.LoadFile("../../agents.json")
+			cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -488,7 +488,7 @@ func TestAuditedHeartbeatFlushFailureCancelsReasoningAndPreventsFallback(t *test
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"late answer\"}}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer provider.Close()
-	cfg, err := modelrouter.LoadFile("../../agents.json")
+	cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +557,7 @@ func TestAuditedNonStreamBodyIdleTracksUnderlyingBytes(t *testing.T) {
 				io.WriteString(w, `"}}],"api_key":"very-secret-test-token"}`)
 			}))
 			defer provider.Close()
-			cfg, err := modelrouter.LoadFile("../../agents.json")
+			cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -632,7 +632,7 @@ func TestAuditedProgressingBodiesRespectRouterByteLimits(t *testing.T) {
 				}
 			}))
 			defer provider.Close()
-			cfg, err := modelrouter.LoadFile("../../agents.json")
+			cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -716,7 +716,7 @@ func TestAuditedPartialTerminalFlushPreservesCorrelatedRecords(t *testing.T) {
 				// Deliberately end without [DONE] after content commitment.
 			}))
 			defer provider.Close()
-			cfg, err := modelrouter.LoadFile("../../agents.json")
+			cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -813,7 +813,7 @@ func lifecycleTestMount(t *testing.T) string {
 // must not refuse the launch, the journal remains the authority, and no
 // projection-v1 directory may appear beneath the mount.
 func TestDurableRunNeedsNoSassabyProjection(t *testing.T) {
-	cfg, e := modelrouter.LoadFile("../../agents.json")
+	cfg, e := modelrouter.LoadFile("../../examples/agents.json")
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -253,7 +253,7 @@ not deterministic remote-model reproduction or universal secret detection.
 - Module independence: `go list -m all` lists only Blesbok; no external Go
   dependencies or local module replacements.
 - Public header check: all commentable sources carry the MIT notice. Root
-  LICENSE exactly matches the public meta license template.
+  LICENSE exactly matches the project MIT template.
 - Credential-pattern review: matches were synthetic fixtures in redaction
   tests; no runtime state or credentials are included in the initial commit.
 

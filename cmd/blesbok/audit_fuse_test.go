@@ -23,7 +23,7 @@ import (
 func TestAuditWritesNoProjectionToSassaby(t *testing.T) {
 	mount := lifecycleTestMount(t)
 	root := durableTempDir(t)
-	cfg, err := modelrouter.LoadFile("../../agents.json")
+	cfg, err := modelrouter.LoadFile("../../examples/agents.json")
 	if err != nil {
 		t.Fatal(err)
 	}

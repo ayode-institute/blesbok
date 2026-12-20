@@ -249,7 +249,7 @@ func TestCatalogRequiredMetadataKeys(t *testing.T) {
 }
 
 func TestValidateCatalogsExampleDocumentPasses(t *testing.T) {
-	cfg, err := LoadFile(filepath.Join("..", "agents.json"))
+	cfg, err := LoadFile(filepath.Join("..", "examples", "agents.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestContextWindowDeclarationIsCrossChecked(t *testing.T) {
 // ("declared_only"). A declaration is never silently presented as verified.
 func TestBuildReportRecordsContextWindowProvenance(t *testing.T) {
 	now := time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC)
-	cfg, err := LoadFile(filepath.Join("..", "agents.json"))
+	cfg, err := LoadFile(filepath.Join("..", "examples", "agents.json"))
 	if err != nil {
 		t.Fatalf("load example agents.json: %v", err)
 	}
@@ -480,7 +480,7 @@ func TestSnapshotRoundTripPreservesValidation(t *testing.T) {
 	if reloaded["vercel"].Len() != 4 || reloaded["openrouter"].BodySHA256 != catalogs["openrouter"].BodySHA256 {
 		t.Fatalf("snapshot lost entries or provenance")
 	}
-	cfg, err := LoadFile(filepath.Join("..", "agents.json"))
+	cfg, err := LoadFile(filepath.Join("..", "examples", "agents.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "id": "repository-change",
+  "start": "planned",
+  "states": {
+    "planned": {
+      "agents": ["planner"],
+      "next": [
+        {
+          "to": "plan-reviewed",
+          "when": [
+            {"evidence": "plan.accepted", "field": "status", "equals": "accepted"}
+          ]
+        },
+        {
+          "to": "abandoned",
+          "when": [
+            {"evidence": "plan.accepted", "field": "status", "equals": "refused"}
+          ]
+        }
+      ],
+      "exit": ["plan.accepted"],
+      "evidence": {
+        "plan.accepted": {"status": "string", "plan": "string"}
+      }
+    },
+    "plan-reviewed": {
+      "agents": ["plan-reviewer"],
+      "next": [
+        {
+          "to": "implemented",
+          "when": [
+            {"evidence": "plan-review.verdict", "field": "routing", "equals": "approve"}
+          ]
+        },
+        {
+          "to": "planned",
+          "when": [
+            {"evidence": "plan-review.verdict", "field": "routing", "equals": "revise"}
+          ]
+        },
+        {
+          "to": "abandoned",
+          "when": [
+            {"evidence": "plan-review.verdict", "field": "routing", "equals": "blocked"}
+          ]
+        }
+      ],
+      "exit": ["plan-review.verdict"],
+      "evidence": {
+        "plan-review.verdict": {"routing": "string", "findings": "array"}
+      }
+    },
+    "implemented": {
+      "agents": ["implementer"],
+      "next": [
+        {
+          "to": "reviewed",
+          "when": [
+            {"evidence": "change.checkpointed", "field": "status", "equals": "complete"}
+          ]
+        },
+        {
+          "to": "planned",
+          "when": [
+            {"evidence": "change.checkpointed", "field": "status", "equals": "replan"}
+          ]
+        }
+      ],
+      "exit": ["change.checkpointed"],
+      "evidence": {
+        "change.checkpointed": {"status": "string", "commit": "string", "check": "string"}
+      }
+    },
+    "reviewed": {
+      "agents": ["reviewer"],
+      "next": [
+        {
+          "to": "merged",
+          "when": [
+            {"evidence": "change-review.verdict", "field": "verdict", "equals": "approve"}
+          ]
+        },
+        {
+          "to": "implemented",
+          "when": [
+            {"evidence": "change-review.verdict", "field": "verdict", "equals": "request_changes"}
+          ]
+        },
+        {
+          "to": "abandoned",
+          "when": [
+            {"evidence": "change-review.verdict", "field": "verdict", "equals": "blocked"}
+          ]
+        }
+      ],
+      "exit": ["change-review.verdict"],
+      "evidence": {
+        "change-review.verdict": {"verdict": "string", "findings": "array"}
+      }
+    },
+    "merged": {
+      "agents": ["merger"],
+      "next": [
+        {
+          "to": "abandoned",
+          "when": [
+            {"evidence": "change.merged", "field": "status", "equals": "refused"}
+          ]
+        }
+      ],
+      "exit": ["change.merged"],
+      "evidence": {
+        "change.merged": {"status": "string", "commit": "string"}
+      }
+    },
+    "abandoned": {
+      "agents": ["planner"],
+      "next": [],
+      "exit": ["work.abandoned"],
+      "evidence": {
+        "work.abandoned": {"reason": "string"}
+      }
+    }
+  },
+  "terminal": ["merged", "abandoned"],
+  "maxVisits": 4,
+  "onExhausted": "abandoned"
+}

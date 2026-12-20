@@ -156,7 +156,7 @@ func TestParseAcceptsAnUnreferencedProfileWithoutAWindow(t *testing.T) {
 }
 
 func TestParseExampleDocument(t *testing.T) {
-	cfg, err := LoadFile(filepath.Join("..", "agents.json"))
+	cfg, err := LoadFile(filepath.Join("..", "examples", "agents.json"))
 	if err != nil {
 		t.Fatalf("load example agents.json: %v", err)
 	}
