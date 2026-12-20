@@ -110,7 +110,7 @@ type agentLogOptions struct {
 	stateDir    string
 	logDir      string
 	// claim is the lock client. It is nil in production, where the gateway
-	// opens the fleet's Kudu store; tests inject one over an in-memory backend.
+	// opens the agent-log lock store; tests inject one over an in-memory backend.
 	claim claimClient
 }
 
@@ -1399,10 +1399,13 @@ type claimClient interface {
 // errAgentLogClaimLost is the write refusal after the lock was broken.
 var errAgentLogClaimLost = errors.New("agent-log: the lock was broken; refusing to write")
 
-// openClaimClient opens the fleet's Kudu store at <sassaby-root>/fleet, the
-// same store the route's stack and environment leases use.
+// openClaimClient opens the agent-log lock store at
+// <sassaby-root>/agentlog-fleet. It is deliberately separate from the route's
+// <sassaby-root>/fleet store: a lock row is not a lease row, and every fleet
+// consumer must otherwise understand the new schema and share a document with
+// this writer's 10 s heartbeat. The agent log's only reader is Blesbok.
 func openClaimClient(root string) (claimClient, error) {
-	fleet := filepath.Join(root, "fleet")
+	fleet := filepath.Join(root, "agentlog-fleet")
 	if err := os.MkdirAll(fleet, 0700); err != nil {
 		return nil, fmt.Errorf("agent-log: claim store %s: %w", fleet, err)
 	}
