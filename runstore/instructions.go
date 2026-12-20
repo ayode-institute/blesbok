@@ -55,6 +55,30 @@ type Instructions struct {
 	References  []Reference       `json:"references"`
 }
 
+// gitOutput runs one git query in dir, carrying the child's stderr into the
+// error. Output() keeps stderr on the ExitError; returning the bare exit status
+// erased the repository's own reason from the run's instruction manifest and
+// its permanent ledger.
+func gitOutput(dir string, args ...string) ([]byte, error) {
+	command := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	output, err := command.Output()
+	if err == nil {
+		return output, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if text := strings.TrimSpace(string(exit.Stderr)); text != "" {
+			const limit = 2000
+			if len(text) > limit {
+				text = "…" + text[len(text)-limit:]
+			}
+			text = strings.ReplaceAll(text, "\r", "")
+			return nil, fmt.Errorf("%w: %s", err, strings.ReplaceAll(text, "\n", " | "))
+		}
+	}
+	return nil, err
+}
+
 // Snapshot validates the explicitly declared transitive closure and hashes the
 // actual bytes read. It does not infer reading order or follow arbitrary links.
 func (s *Store) Snapshot(manifestPath string) (*Instructions, error) {
@@ -97,9 +121,9 @@ func (s *Store) Snapshot(manifestPath string) (*Instructions, error) {
 		}
 		sources[source.ID] = root
 		// Capture actual Git provenance when available, and check a supplied pin.
-		rev, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
+		rev, err := gitOutput(root, "rev-parse", "HEAD")
 		if err != nil && source.Revision != "" {
-			return nil, fmt.Errorf("cannot verify revision for source %s", source.ID)
+			return nil, fmt.Errorf("cannot verify revision for source %s: %w", source.ID, err)
 		}
 		if err == nil {
 			actual := strings.TrimSpace(string(rev))
@@ -107,9 +131,9 @@ func (s *Store) Snapshot(manifestPath string) (*Instructions, error) {
 				return nil, fmt.Errorf("source %s revision mismatch", source.ID)
 			}
 			manifest.Sources[i].Revision = actual
-			status, err := exec.Command("git", "-C", root, "status", "--porcelain", "--untracked-files=normal").Output()
+			status, err := gitOutput(root, "status", "--porcelain", "--untracked-files=normal")
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("read worktree state for source %s: %w", source.ID, err)
 			}
 			manifest.Sources[i].Dirty = len(status) > 0
 		}

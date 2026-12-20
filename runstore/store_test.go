@@ -410,3 +410,20 @@ func TestStreamCollectionsAreWrittenWithoutASync(t *testing.T) {
 		t.Fatal("a decision collection lost its sync")
 	}
 }
+
+// A source that cannot be verified must say why. git's stderr is the only place
+// the reason exists, and the instruction manifest is the run's permanent row.
+func TestSnapshotCarriesGitStderr(t *testing.T) {
+	path, m := testManifest(t)
+	m.Sources[0].Revision = "nonexistent"
+	writeManifest(t, path, m)
+	s, e := New(t.TempDir(), "atlas", identity, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	_, e = s.Snapshot(path)
+	if e == nil || !strings.Contains(e.Error(), "not a git repository") {
+		t.Fatalf("the manifest discarded git's stderr: %v", e)
+	}
+}
