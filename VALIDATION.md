@@ -343,7 +343,7 @@ assertion later.
 | the directory entry the append creates | one file per collection, WITHOUT the selector suffix: `@provider`, `@liveness`, `@session`, `@summary` |
 | boundary selector the watchdog reads (`@liveness[_last].verdict`, `@provider[_last].kind`) | works |
 | positional reads (`@provider._last`, `@provider[N]`, `._count`) | works |
-| Kudu lock acquire / renew / release through the mount (`fleet/_leases`) | works |
+| Kudu lock acquire / renew / release through the mount (`agentlog-fleet/_leases`) | works |
 | `srcDigest` read back through the mount | equals `sha256` of the journal entry's `data` member |
 
 Two things this measurement CHANGED in the implementation, both found only by
@@ -400,11 +400,12 @@ installed binaries were left untouched.
    immediately before its finish row. The plan does not fix an ordering within an
    attempt, and the fields an attempt row carries (`route`, `model`, `profile`,
    `effort`, reported prompt tokens) are only all known then.
-4. **The agent log's claim is a Kudu lock** at `<root>/fleet`, resource
-   `agentlog:<owner>/<repository>#<issue>` (an observer appends
-   `#observer-<digest>`). The board's `_live` link is the run writer's. The lock
-   is the same store the route's stack and environment leases use, so the claim
-   is visible in `kudu status` and `kudu explain` beside them.
+4. **The agent log's claim is a Kudu lock** in its own store at
+   `<root>/agentlog-fleet`, resource `agentlog:<owner>/<repository>#<issue>` (an
+   observer appends `#observer-<digest>`). The route's lease store is
+   `<root>/fleet`; the lock stays out of it because a lock row is not a lease row
+   and a shared document would put this writer's 10 s heartbeat on the same CAS
+   target as every route lease.
 5. **`-agent-session` is REMOVED.** D11's closed row schema has no member for a
    session id and F13 asserts each row's member set exactly, so the value would
    have had nowhere to go and the flag would have been accepted and silently

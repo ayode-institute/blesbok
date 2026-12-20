@@ -422,7 +422,7 @@ must be separate from the mount. Do not edit its files while mounted.
 │                   └── s<letters>.bin  append-only redacted payload segments
 ├── sassaby/                          live FUSE mount: agent-log leaf only
 │   ├── _live/                        the run writer's live leaf link
-│   ├── fleet/_leases/                the agent log's Kudu lock (and route leases)
+│   ├── agentlog-fleet/_leases/       the agent log's Kudu lock
 │   └── <project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/
 │       └── @session                  ready/bound/stop identity rows
 └── sassabystore/                     Sassaby-managed physical backing files
@@ -760,10 +760,14 @@ ABSENT until a tool-lifecycle feed exists: its absence is stated, never
 zero-filled, and the verdict never depends on it. The idle timeout is
 `-agent-idle-timeout` (default 20 m).
 
-The agent log's claim is a **Kudu lock** in the fleet's store at
-`<root>/fleet`, on the resource `agentlog:<owner>/<repository>#<issue>`. An
-observer claims `#observer-<digest>` instead, scoped to its own instance, so it
-can log beside a live worker. The gateway acquires the lock before the router
+The agent log's claim is a **Kudu lock** in its own store at
+`<root>/agentlog-fleet`, on the resource
+`agentlog:<owner>/<repository>#<issue>`. It is deliberately separate from the
+route's `<root>/fleet`: a lock row is not a lease row, so sharing that document
+would force every fleet consumer onto the same Kudu schema and share a CAS
+target with this writer's 10 s heartbeat. An observer claims
+`#observer-<digest>` instead, scoped to its own instance, so it can log beside a
+live worker. The gateway acquires the lock before the router
 starts, renews it on the 10 s tick, verifies it before **every** write, and
 releases it on stop. A lock a successor has broken refuses every later write:
 the old writer cannot append to the log after its claim was taken. A suspect

@@ -172,6 +172,10 @@ func TestAgentLogOnRealMount(t *testing.T) {
 	if _, err := openAgentLog(store, secondOptions); !errors.Is(err, ErrAgentLogClaim) {
 		t.Fatalf("a live claim was taken: %v", err)
 	}
+	// The route's fleet store is untouched: the lock lives in its own store.
+	if _, err := os.Stat(filepath.Join(mount, "fleet")); !os.IsNotExist(err) {
+		t.Fatalf("the agent log wrote into the route fleet store: %v", err)
+	}
 	if err := log.ready(); err != nil {
 		t.Fatal(err)
 	}
