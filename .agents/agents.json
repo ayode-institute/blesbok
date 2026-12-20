@@ -88,6 +88,19 @@
     }
   },
   "agents": {
+    "route-planner": {
+      "selection": "preferred",
+      "choices": [
+        {
+          "provider": "vercel",
+          "model": "gpt-luna-high"
+        },
+        {
+          "provider": "openrouter",
+          "model": "gpt-luna-high"
+        }
+      ]
+    },
     "planner": {
       "selection": "preferred",
       "choices": [

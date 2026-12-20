@@ -9,19 +9,30 @@
         {
           "to": "plan-reviewed",
           "when": [
-            {"evidence": "plan.accepted", "field": "status", "equals": "accepted"}
+            {
+              "evidence": "plan.accepted",
+              "field": "status",
+              "equals": "accepted"
+            }
           ]
         },
         {
-          "to": "abandoned",
+          "to": "needs-human",
           "when": [
-            {"evidence": "plan.accepted", "field": "status", "equals": "refused"}
+            {
+              "evidence": "plan.accepted",
+              "field": "status",
+              "equals": "refused"
+            }
           ]
         }
       ],
       "exit": ["plan.accepted"],
       "evidence": {
-        "plan.accepted": {"status": "string", "plan": "string"}
+        "plan.accepted": {
+          "status": "string",
+          "plan": "string"
+        }
       }
     },
     "plan-reviewed": {
@@ -30,25 +41,40 @@
         {
           "to": "implemented",
           "when": [
-            {"evidence": "plan-review.verdict", "field": "routing", "equals": "approve"}
+            {
+              "evidence": "plan-review.verdict",
+              "field": "routing",
+              "equals": "approve"
+            }
           ]
         },
         {
           "to": "planned",
           "when": [
-            {"evidence": "plan-review.verdict", "field": "routing", "equals": "revise"}
+            {
+              "evidence": "plan-review.verdict",
+              "field": "routing",
+              "equals": "revise"
+            }
           ]
         },
         {
-          "to": "abandoned",
+          "to": "needs-human",
           "when": [
-            {"evidence": "plan-review.verdict", "field": "routing", "equals": "blocked"}
+            {
+              "evidence": "plan-review.verdict",
+              "field": "routing",
+              "equals": "blocked"
+            }
           ]
         }
       ],
       "exit": ["plan-review.verdict"],
       "evidence": {
-        "plan-review.verdict": {"routing": "string", "findings": "array"}
+        "plan-review.verdict": {
+          "routing": "string",
+          "findings": "array"
+        }
       }
     },
     "implemented": {
@@ -57,19 +83,41 @@
         {
           "to": "reviewed",
           "when": [
-            {"evidence": "change.checkpointed", "field": "status", "equals": "complete"}
+            {
+              "evidence": "change.checkpointed",
+              "field": "status",
+              "equals": "complete"
+            }
           ]
         },
         {
           "to": "planned",
           "when": [
-            {"evidence": "change.checkpointed", "field": "status", "equals": "replan"}
+            {
+              "evidence": "change.checkpointed",
+              "field": "status",
+              "equals": "replan"
+            }
+          ]
+        },
+        {
+          "to": "needs-human",
+          "when": [
+            {
+              "evidence": "change.checkpointed",
+              "field": "status",
+              "equals": "refused"
+            }
           ]
         }
       ],
       "exit": ["change.checkpointed"],
       "evidence": {
-        "change.checkpointed": {"status": "string", "commit": "string", "check": "string"}
+        "change.checkpointed": {
+          "status": "string",
+          "commit": "string",
+          "check": "string"
+        }
       }
     },
     "reviewed": {
@@ -78,52 +126,96 @@
         {
           "to": "merged",
           "when": [
-            {"evidence": "change-review.verdict", "field": "verdict", "equals": "approve"}
+            {
+              "evidence": "change-review.verdict",
+              "field": "verdict",
+              "equals": "approve"
+            }
           ]
         },
         {
           "to": "implemented",
           "when": [
-            {"evidence": "change-review.verdict", "field": "verdict", "equals": "request_changes"}
+            {
+              "evidence": "change-review.verdict",
+              "field": "verdict",
+              "equals": "request_changes"
+            }
           ]
         },
         {
-          "to": "abandoned",
+          "to": "needs-human",
           "when": [
-            {"evidence": "change-review.verdict", "field": "verdict", "equals": "blocked"}
+            {
+              "evidence": "change-review.verdict",
+              "field": "verdict",
+              "equals": "blocked"
+            }
           ]
         }
       ],
       "exit": ["change-review.verdict"],
       "evidence": {
-        "change-review.verdict": {"verdict": "string", "findings": "array"}
+        "change-review.verdict": {
+          "verdict": "string",
+          "findings": "array"
+        }
       }
     },
     "merged": {
       "agents": ["merger"],
       "next": [
         {
-          "to": "abandoned",
+          "to": "succeeded",
           "when": [
-            {"evidence": "change.merged", "field": "status", "equals": "refused"}
+            {
+              "evidence": "change.merged",
+              "field": "status",
+              "equals": "merged"
+            }
+          ]
+        },
+        {
+          "to": "needs-human",
+          "when": [
+            {
+              "evidence": "change.merged",
+              "field": "status",
+              "equals": "refused"
+            }
           ]
         }
       ],
       "exit": ["change.merged"],
       "evidence": {
-        "change.merged": {"status": "string", "commit": "string"}
+        "change.merged": {
+          "status": "string",
+          "commit": "string"
+        }
       }
     },
-    "abandoned": {
+    "succeeded": {
+      "agents": ["merger"],
+      "next": [],
+      "exit": ["route.succeeded"],
+      "evidence": {
+        "route.succeeded": {
+          "status": "string"
+        }
+      }
+    },
+    "needs-human": {
       "agents": ["planner"],
       "next": [],
-      "exit": ["work.abandoned"],
+      "exit": ["work.needs-human"],
       "evidence": {
-        "work.abandoned": {"reason": "string"}
+        "work.needs-human": {
+          "reason": "string"
+        }
       }
     }
   },
-  "terminal": ["merged", "abandoned"],
+  "terminal": ["succeeded", "needs-human"],
   "maxVisits": 4,
-  "onExhausted": "abandoned"
+  "onExhausted": "needs-human"
 }
