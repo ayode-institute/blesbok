@@ -33,7 +33,7 @@ supported platform.
 - [Run storage and directory structure](#run-storage-and-directory-structure)
 - [Agent log](#agent-log)
 - [Library](#library)
-- [Shared review correlation (prototype, backend #7817)](#shared-review-correlation-prototype-backend-7817)
+- [Shared review correlation (prototype)](#shared-review-correlation-prototype)
 - [Status and versioning](#status-and-versioning)
 - [License](#license)
 - [About ĀYŌDÈ](#about-āyōdè)
@@ -310,8 +310,7 @@ that answers without a usage frame reports nothing at all, so a NON-STREAMING
 attempt is always in the unmeasured state — its zero is a placeholder, never a
 measurement. That is a gap in the router, not a property of the provider: a
 non-streaming completion carries its counts in the response body, which this path
-does not parse. Tracked in
-[codermerlin.academy-backend#8180](https://github.com/ayode-institute/codermerlin.academy-backend/issues/8180).
+does not parse. Tracked in the consuming backend's issue tracker.
 
 Each provider attempt is also written to the raw journal as a `modelrouter`
 row. A legacy run's checked replay can publish those rows to a RUN-LEVEL
@@ -1014,7 +1013,7 @@ breaking change may land in a minor release, and its commit message says so.
 Report problems against the current `main`. [SECURITY.md](SECURITY.md) states what
 is supported and how to report a vulnerability privately.
 
-## Shared review correlation (prototype, backend #7817)
+## Shared review correlation (prototype)
 
 An authenticated chat request may carry one `X-Klipspringer-Correlation` header.
 Its JSON uses the version-1 `Correlation` wire value this gateway carries:
