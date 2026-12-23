@@ -155,8 +155,8 @@ def main(argv: list[str]) -> int:
     # A stop or an abandonment is not a transition to a new status: the issue is
     # no longer being handled, so the label comes off and the status stays where
     # the work reached it.
-    terminal_states = set(table.get("stops", {}).get("terminalStates", ["abandoned", "archived"]))
-    if outcome in ("stopped", "abandoned") or envelope.get("to") in terminal_states:
+    terminal_states = set(table.get("stops", {}).get("terminalStates", ["closed"]))
+    if outcome in ("stopped", "suspended") or envelope.get("to") in terminal_states:
         if table["stops"].get("removeEntrainedLabel"):
             if table["entrainedLabel"] in labels(repository, number):
                 actions.append(f"remove label {table['entrainedLabel']}")

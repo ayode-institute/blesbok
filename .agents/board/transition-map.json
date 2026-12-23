@@ -51,12 +51,34 @@
     "reviewed->implemented": {
       "status": "Development"
     },
-    "merged->succeeded": {}
+    "merged->closed": {},
+    "planned->disposition": {
+      "status": "Sprint Selected"
+    },
+    "plan-reviewed->disposition": {
+      "status": "Development"
+    },
+    "implemented->disposition": {
+      "status": "Development"
+    },
+    "reviewed->disposition": {
+      "status": "Development"
+    },
+    "merged->disposition": {
+      "status": "Ready for Development Deployment"
+    },
+    "disposition->planned": {
+      "status": "Sprint Selected"
+    },
+    "disposition->implemented": {
+      "status": "Development"
+    },
+    "disposition->closed": {}
   },
   "stops": {
     "removeEntrainedLabel": true,
     "terminalStates": [
-      "needs-human"
+      "closed"
     ]
   }
 }

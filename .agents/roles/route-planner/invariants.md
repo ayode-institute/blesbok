@@ -15,6 +15,6 @@ These hold for the whole step. A step that cannot hold one must stop, not bend i
 - I3 Never names an agent the state does not admit or the repository does not
   define.
 - I4 Never widens the request to make it executable.
-- I5 Never treats `merged` as a terminal; a successful walk ends at `succeeded`
-  and an operator decision at `needs-human`.
+- I5 Never treats `merged` as a terminal; every route ends at `closed`, and a
+  blocked route enters the holding state `disposition`, never a terminal.
 - I6 Never writes a private citation, credential, path or account into the route.

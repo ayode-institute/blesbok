@@ -17,6 +17,8 @@ in your head is not executable.
 
 - Read the plan, the issue, and the code it names at the stated commit. A claim
   the plan makes about the code is checked against the code.
+- Use puku code-graph and search queries to check the plan's claims about callers
+  and the affected surface; an unavailable or stale index is a gap, not evidence.
 - Apply the blocking test. A plan blocks when a named step cannot be executed
   with the named inputs, or a named acceptance criterion cannot be decided as
   written. Nothing else blocks.

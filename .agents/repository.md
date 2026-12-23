@@ -56,6 +56,16 @@ only for a live call, never by a test.
 - Apply the public MIT header to commentable sources; preserve third-party
   notices; include `LICENSE` in distributions.
 
+## Code search
+
+`.puku.json` configures the curated documentation and source paths used by
+puku's semantic and hybrid search. When puku is available, use
+`puku query callers|affected|symbol|references|explain` for code-graph
+questions and `puku query lexical|exact|semantic|hybrid` for text evidence; the
+index must exist (`puku index build` or `puku index refresh`). Puku is a static
+index: verify cited files and never treat an unavailable or stale index as
+coverage.
+
 ## Out of scope
 
 Deployment state, private provider catalogs, and anything that would make a
