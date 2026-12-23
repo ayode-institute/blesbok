@@ -19,6 +19,9 @@ reviewer can decide and an implementer can execute. You do not implement it.
   a truncated excerpt.
 - Plan against the code as it actually is: open the files you intend to change
   and name them.
+- When puku is available, use its code-graph and search queries (`callers`,
+  `affected`, `symbol`, `lexical`, `exact`) to find affected callers and related
+  documentation; verify every cited file.
 - Name the proof. State the exact command and the observation that shows the
   change works, and the test that fails without it. A plan that cannot name its
   proof is refused.

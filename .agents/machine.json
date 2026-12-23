@@ -1,10 +1,12 @@
 {
-  "version": 1,
+  "version": 2,
   "id": "repository-change",
   "start": "planned",
   "states": {
     "planned": {
-      "agents": ["planner"],
+      "agents": [
+        "planner"
+      ],
       "next": [
         {
           "to": "plan-reviewed",
@@ -17,7 +19,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "plan.accepted",
@@ -27,7 +29,9 @@
           ]
         }
       ],
-      "exit": ["plan.accepted"],
+      "exit": [
+        "plan.accepted"
+      ],
       "evidence": {
         "plan.accepted": {
           "status": "string",
@@ -36,7 +40,9 @@
       }
     },
     "plan-reviewed": {
-      "agents": ["plan-reviewer"],
+      "agents": [
+        "plan-reviewer"
+      ],
       "next": [
         {
           "to": "implemented",
@@ -59,7 +65,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "plan-review.verdict",
@@ -69,7 +75,9 @@
           ]
         }
       ],
-      "exit": ["plan-review.verdict"],
+      "exit": [
+        "plan-review.verdict"
+      ],
       "evidence": {
         "plan-review.verdict": {
           "routing": "string",
@@ -78,7 +86,9 @@
       }
     },
     "implemented": {
-      "agents": ["implementer"],
+      "agents": [
+        "implementer"
+      ],
       "next": [
         {
           "to": "reviewed",
@@ -101,7 +111,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "change.checkpointed",
@@ -111,7 +121,9 @@
           ]
         }
       ],
-      "exit": ["change.checkpointed"],
+      "exit": [
+        "change.checkpointed"
+      ],
       "evidence": {
         "change.checkpointed": {
           "status": "string",
@@ -121,7 +133,9 @@
       }
     },
     "reviewed": {
-      "agents": ["reviewer"],
+      "agents": [
+        "reviewer"
+      ],
       "next": [
         {
           "to": "merged",
@@ -144,7 +158,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "change-review.verdict",
@@ -154,7 +168,9 @@
           ]
         }
       ],
-      "exit": ["change-review.verdict"],
+      "exit": [
+        "change-review.verdict"
+      ],
       "evidence": {
         "change-review.verdict": {
           "verdict": "string",
@@ -163,10 +179,12 @@
       }
     },
     "merged": {
-      "agents": ["merger"],
+      "agents": [
+        "merger"
+      ],
       "next": [
         {
-          "to": "succeeded",
+          "to": "closed",
           "when": [
             {
               "evidence": "change.merged",
@@ -176,7 +194,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "change.merged",
@@ -186,7 +204,9 @@
           ]
         }
       ],
-      "exit": ["change.merged"],
+      "exit": [
+        "change.merged"
+      ],
       "evidence": {
         "change.merged": {
           "status": "string",
@@ -194,28 +214,73 @@
         }
       }
     },
-    "succeeded": {
-      "agents": ["merger"],
-      "next": [],
-      "exit": ["route.succeeded"],
+    "disposition": {
+      "agents": [
+        "planner"
+      ],
+      "next": [
+        {
+          "to": "planned",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "revise"
+            }
+          ]
+        },
+        {
+          "to": "implemented",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "resume"
+            }
+          ]
+        },
+        {
+          "to": "closed",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "close"
+            }
+          ]
+        }
+      ],
+      "exit": [
+        "work.disposition"
+      ],
       "evidence": {
-        "route.succeeded": {
-          "status": "string"
+        "work.disposition": {
+          "outcome": "string"
         }
       }
     },
-    "needs-human": {
-      "agents": ["planner"],
+    "closed": {
+      "agents": [
+        "planner"
+      ],
       "next": [],
-      "exit": ["work.needs-human"],
+      "exit": [
+        "route.closed"
+      ],
       "evidence": {
-        "work.needs-human": {
-          "reason": "string"
+        "route.closed": {
+          "outcome": "string",
+          "delivered": "boolean"
         }
       }
     }
   },
-  "terminal": ["succeeded", "needs-human"],
+  "terminalStates": [
+    "closed"
+  ],
+  "holdingStates": [
+    "disposition"
+  ],
   "maxVisits": 4,
-  "onExhausted": "needs-human"
+  "onExhausted": "disposition"
 }
