@@ -410,7 +410,7 @@ installed binaries were left untouched.
    `<root>/agentlog-fleet`, resource `agentlog:<owner>/<repository>#<issue>` (an
    observer appends `#observer-<digest>`). The route's lease store is
    `<root>/fleet`; the lock stays out of it because a lock row is not a lease row
-   and a shared document would put this writer's 10 s heartbeat on the same CAS
+   and a shared document would put this writer's 30 s heartbeat on the same CAS
    target as every route lease.
 5. **`-agent-session` is REMOVED.** D11's closed row schema has no member for a
    session id and F13 asserts each row's member set exactly, so the value would

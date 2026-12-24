@@ -776,10 +776,10 @@ The agent log's claim is a **Kudu lock** in its own store at
 `agentlog:<owner>/<repository>#<issue>`. It is deliberately separate from the
 route's `<root>/fleet`: a lock row is not a lease row, so sharing that document
 would force every fleet consumer onto the same Kudu schema and share a CAS
-target with this writer's 10 s heartbeat. An observer claims
+target with this writer's 30 s heartbeat. An observer claims
 `#observer-<digest>` instead, scoped to its own instance, so it can log beside a
 live worker. The gateway acquires the lock before the router
-starts, renews it on the 10 s tick, verifies it before **every** write, and
+starts, renews it on an independent 30 s heartbeat, verifies it before **every** write, and
 releases it on stop. A lock a successor has broken refuses every later write:
 the old writer cannot append to the log after its claim was taken. A suspect
 lock still holds, and the writer renews before writing. A **live** holder

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1233,4 +1234,76 @@ func TestDeadHolderIsReclaimed(t *testing.T) {
 		t.Fatalf("dead lock still listed: %+v (%v)", status.Leases, err)
 	}
 	log.Stop("test", 0)
+}
+
+// countingClaim counts renewals while delegating to the real claim client.
+type countingClaim struct {
+	inner  claimClient
+	renews atomic.Int64
+}
+
+func (c *countingClaim) Acquire(ctx context.Context, req kudu.AcquireRequest) (kudu.Grant, error) {
+	return c.inner.Acquire(ctx, req)
+}
+func (c *countingClaim) Renew(ctx context.Context, req kudu.RenewRequest) (kudu.RenewResult, error) {
+	c.renews.Add(1)
+	return c.inner.Renew(ctx, req)
+}
+func (c *countingClaim) Verify(ctx context.Context, req kudu.VerifyRequest) (kudu.VerifyResult, error) {
+	return c.inner.Verify(ctx, req)
+}
+func (c *countingClaim) Release(ctx context.Context, req kudu.ReleaseRequest) (kudu.ReleaseResult, error) {
+	return c.inner.Release(ctx, req)
+}
+
+func livenessRowCount(t *testing.T, leaf string) int {
+	t.Helper()
+	path := filepath.Join(leaf, "@liveness[_count]")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return 0
+	}
+	return len(leafRows(t, leaf, "liveness"))
+}
+
+// The Kudu claim heartbeat is its own 30 s cadence, not the 10 s liveness tick.
+// A fast liveness tick must not renew the claim, and a fast renewal tick must
+// not emit liveness rows.
+func TestRenewalCadenceIsSeparateFromLivenessTick(t *testing.T) {
+	if agentLogTick != 10*time.Second || agentLogRenew != 30*time.Second {
+		t.Fatalf("cadences = tick %v renew %v, want 10s and 30s", agentLogTick, agentLogRenew)
+	}
+
+	log, _ := openFixture(t)
+	claim := &countingClaim{inner: log.claim}
+	log.claim = claim
+	go log.runCadences(time.Hour, 2*time.Millisecond, time.Hour)
+	deadline := time.Now().Add(5 * time.Second)
+	for livenessRowCount(t, log.leaf) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	log.Stop("test", 0)
+	if got := livenessRowCount(t, log.leaf); got < 2 {
+		t.Fatalf("liveness rows = %d, want at least 2 before stop", got)
+	}
+	if renews := claim.renews.Load(); renews != 0 {
+		t.Fatalf("liveness tick renewed the claim %d time(s)", renews)
+	}
+
+	renewing, _ := openFixture(t)
+	claim = &countingClaim{inner: renewing.claim}
+	renewing.claim = claim
+	go renewing.runCadences(time.Hour, time.Hour, 2*time.Millisecond)
+	deadline = time.Now().Add(5 * time.Second)
+	for claim.renews.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	renews := claim.renews.Load()
+	beforeStop := livenessRowCount(t, renewing.leaf)
+	renewing.Stop("test", 0)
+	if renews < 1 {
+		t.Fatalf("renews = %d, want at least one renewal", renews)
+	}
+	if beforeStop != 0 {
+		t.Fatalf("renewal tick emitted %d liveness row(s) before stop", beforeStop)
+	}
 }
