@@ -1409,7 +1409,7 @@ func openClaimClient(root string) (claimClient, error) {
 	if err := os.MkdirAll(fleet, 0700); err != nil {
 		return nil, fmt.Errorf("agent-log: claim store %s: %w", fleet, err)
 	}
-	client, err := kudu.OpenSassaby(fleet, kudu.Options{})
+	client, err := kudu.OpenSassaby(fleet, kudu.Options{HistoryDir: kuduHistoryDir(fleet)})
 	if err != nil {
 		return nil, fmt.Errorf("agent-log: claim store %s: %w", fleet, err)
 	}
