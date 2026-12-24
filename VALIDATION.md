@@ -12,6 +12,12 @@ Validated on Linux/amd64 with Go 1.27.3 on 2026-11-26.
 
 ## Storage v2 (current behavior)
 
+Current cleanup: the legacy `blesbok replay` command, verified replay destination
+and Sassaby per-run projection writer were removed. A gateway run is journal-only;
+no `projection-v1/` tree is written, and `projection-format.json` remains in raw
+runs only for layout compatibility. Historical sections below describe earlier
+deliveries.
+
 Validated on Linux/amd64 with Go 1.27.4 on 2026-12-08.
 
 - The gateway opens a journal-only run store: `cmd/blesbok/audit.go` no longer

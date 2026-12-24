@@ -19,8 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -35,97 +33,11 @@ const segmentRecordsLimit = 64
 
 var namePattern = regexp.MustCompile(`^[a-z]+$`)
 
-// ownedTableCollections are the collections published as an OWNED TABLE: one
-// run-level Sassaby table whose rows are the records themselves, not
-// capture-event references. They exist so a reader can address a field directly
-// — `cat '@modelrouter[_last].deadlines.context_budget_fraction'` — which a
-// reference cannot support without following a pointer back into the journal.
-//
-// An owned table is NOT a projection collection: it is exempt from the
-// canonical encoding (which accepts only integer JSON numbers) and from the
-// decode-on-verify that a collection write performs. Its rows are still written
-// to the journal and still indexed in @events with their offset and digest, so
-// the raw capture and its integrity chain are unchanged.
-var ownedTableCollections = map[string]bool{
-	"modelrouter": true,
-}
-
-// ownedTableBytesLimit bounds one run's owned-table buffer. The table is a
-// diagnostic VIEW; past this bound further rows stay in the journal (where they
-// are durable) and the table stops growing, so a long run cannot turn a reading
-// aid into unbounded memory or a per-append rewrite that grows quadratically
-// . It sits well inside Sassaby's per-file bound.
-//
-// It is a VARIABLE only so a test can lower it and drive the live projection and
-// replay through the bound end to end on a real mount. Nothing in the program
-// assigns it, and a test that lowers it must restore it. A constant would make the
-// bound's WIRING untestable, and a test of appendOwnedTableRow alone cannot catch
-// replay reverting to an unbounded append — which is the defect that was found
-var ownedTableBytesLimit = 8 << 20
-
-// ownedTable reports whether collection is published as an owned table.
-func ownedTable(collection string) bool { return ownedTableCollections[collection] }
-
-// appendOwnedRow republishes an owned table after one append. It is deliberately
-// NON-FATAL: the journal row and its @events capture-event are already committed
-// when this runs, so a view that cannot be published is a diagnostic gap to be
-// repaired by replay, never a reason to stop the projection and refuse
-// lifecycle admission.
-func (s *Store) appendOwnedRow(event Event) {
-	if s.project == nil {
-		return
-	}
-	if s.ownedRows == nil {
-		s.ownedRows = map[string][]byte{}
-	}
-	if s.ownedTruncated == nil {
-		s.ownedTruncated = map[string]bool{}
-	}
-	kept, err := appendOwnedTableRow(s.ownedRows, event, ownedTableBytesLimit)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "blesbok: owned table row not canonicalised: %v\n", err)
-		return
-	}
-	if !kept {
-		if !s.ownedTruncated[event.Collection] {
-			s.ownedTruncated[event.Collection] = true
-			fmt.Fprintf(os.Stderr, "blesbok: owned table %s reached %d bytes; later rows remain in the journal only\n",
-				event.Collection, ownedTableBytesLimit)
-		}
-		return
-	}
-	if err := s.project(filepath.Join(s.Run, "@"+event.Collection), s.ownedRows[event.Collection]); err != nil {
-		fmt.Fprintf(os.Stderr, "blesbok: owned table %s not published: %v\n", event.Collection, err)
-	}
-}
-
-// appendOwnedTableRow canonicalises one row and appends it to the collection's
-// buffer, refusing the append that would push the buffer past limit. It reports
-// whether the row was kept, and never treats the bound as an error: the journal
-// row is already committed, so the table is a view that stops growing.
-//
-// BOTH the live projection and replay call this. Replay accumulating without the
-// bound would publish a table the live path would have truncated, so a replayed
-// digest could never equal the live file.
-func appendOwnedTableRow(buffer map[string][]byte, event Event, limit int) (bool, error) {
-	canonical, err := canonicalTableRow(event.Data)
-	if err != nil {
-		return false, err
-	}
-	existing := buffer[event.Collection]
-	if len(existing)+len(canonical)+1 > limit {
-		return false, nil
-	}
-	buffer[event.Collection] = append(existing, append(canonical, '\n')...)
-	return true, nil
-}
+// Sanitizer must remove secrets without discarding non-secret data.
+type Sanitizer func([]byte) ([]byte, error)
 
 // canonicalTableRow re-encodes a row the way Sassaby stores it: object keys
-// sorted lexically, numbers preserved verbatim. An owned table is compared by
-// digest on write, and the mount canonicalises what it accepts, so a struct row
-// written in field order would read back in a different order and look like a
-// mismatch. json.Number keeps the literal (0.8 stays 0.8) instead of round-
-// tripping through float64.
+// sorted lexically, numbers preserved verbatim.
 func canonicalTableRow(data []byte) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
@@ -135,12 +47,6 @@ func canonicalTableRow(data []byte) ([]byte, error) {
 	}
 	return json.Marshal(value)
 }
-
-// Sanitizer must remove secrets without discarding non-secret data.
-type Sanitizer func([]byte) ([]byte, error)
-
-// Projector writes a complete collection, replacing it atomically through Sassaby.
-type Projector func(relative string, records []byte) error
 
 // Event is one journal row: host and run identity, stream position, collection and the recorded data.
 // Unprojected marks a row the journal keeps but the run tree must not receive
@@ -158,7 +64,6 @@ type Event struct {
 	Data        json.RawMessage `json:"data"`
 	Unprojected bool            `json:"unprojected,omitempty"`
 	source      *Artifact
-	projected   []byte
 }
 
 // Artifact names the exact bytes of a raw record: path, offset, length and digest.
@@ -191,35 +96,25 @@ type Payload struct {
 // Store is an open run: its raw journal, its checked structured projection and the lock that keeps a
 // second process out.
 type Store struct {
-	hostID            string
-	host              string
-	Root              string
-	Router            string
-	Run               string
-	Dir               string
-	sanitize          Sanitizer
-	project           Projector
-	eventSink         EventEmitter
-	sinkError         error
-	mu                sync.Mutex
-	seq               uint64
-	segment           uint64
-	size              int
-	lock              *os.File
-	failed            error
-	projectionError   error
-	derivedIndex      *records.Index
-	derivedRoot       *os.Root
-	rawRoot           *os.Root
-	derivedScratch    string
-	projectedBytes    int64
-	projectionRecords []Event
-	projectionBytes   int
-	projectionFirst   int64
-	// ownedRows accumulates the raw JSONL of each owned table so the run-level
-	// file can be republished whole on every append.
-	ownedRows      map[string][]byte
-	ownedTruncated map[string]bool
+	hostID         string
+	host           string
+	Root           string
+	Router         string
+	Run            string
+	Dir            string
+	sanitize       Sanitizer
+	eventSink      EventEmitter
+	sinkError      error
+	mu             sync.Mutex
+	seq            uint64
+	segment        uint64
+	size           int
+	lock           *os.File
+	failed         error
+	derivedIndex   *records.Index
+	derivedRoot    *os.Root
+	rawRoot        *os.Root
+	derivedScratch string
 	rawRecords     int
 	payloadSegment uint64
 	payloadSize    int
@@ -303,7 +198,7 @@ func runPath(host, role string, pid int, started time.Time) (string, error) {
 
 // New opens a run's store under an absolute root, taking the run lock and writing the manifest before any
 // event is accepted.
-func New(root, router string, sanitize Sanitizer, project Projector) (*Store, error) {
+func New(root, router string, sanitize Sanitizer) (*Store, error) {
 	if !filepath.IsAbs(root) || sanitize == nil {
 		return nil, errors.New("absolute state root and sanitizer are required")
 	}
@@ -341,7 +236,7 @@ func New(root, router string, sanitize Sanitizer, project Projector) (*Store, er
 		lock.Close()
 		return nil, err
 	}
-	store := &Store{hostID: hostID, host: host, Root: root, Router: router, Run: run, Dir: dir, sanitize: sanitize, project: project, lock: lock}
+	store := &Store{hostID: hostID, host: host, Root: root, Router: router, Run: run, Dir: dir, sanitize: sanitize, lock: lock}
 	store.rawRoot, e = os.OpenRoot(dir)
 	if e != nil {
 		lock.Close()
@@ -376,9 +271,6 @@ func (s *Store) Err() error { s.mu.Lock(); defer s.mu.Unlock(); return s.failed 
 // Host is the machine name this run was created on. Every row carries it so a
 // leaf collected from several hosts can name the writer.
 func (s *Store) Host() string { return s.host }
-
-// ProjectionError reports a projection failure, which is recorded without stopping raw capture.
-func (s *Store) ProjectionError() error { s.mu.Lock(); defer s.mu.Unlock(); return s.projectionError }
 
 // SetEventSink attaches a receiver for the committed journal lines. It is
 // optional: with none attached the gateway is exactly as it was, and nothing
@@ -588,36 +480,24 @@ func (s *Store) recordLocked(collection string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	event := entry.event
-	// A journal-only run (no projector) derives no collection body. The one row
-	// that still needs its encoded record is a typed lifecycle row, because it
-	// updates the derived admission index; a capture row carries no fact and is
-	// left exactly as the journal wrote it.
-	needsRow := s.project != nil || collection == "lifecycle"
-	if needsRow {
-		event.projected, err = projectionRow(event)
-		if err != nil {
-			return err
-		}
-	}
-	// Reserve derived identities before any raw mutation. Candidate state stays
-	// invisible until the raw commit (and any checked projection) succeeds.
-	var row records.Record
 	var update *records.Update
-	if needsRow {
-		row, err = records.Decode(event.projected)
+	if collection == "lifecycle" {
+		row, err := records.Decode(data)
 		if err != nil {
 			return err
 		}
-		if s.projectionError == nil {
-			update, err = s.prepareIndex(row, event.projected)
-			if err != nil {
-				return err
-			}
+		if row.StreamID != runStream(s.Run) {
+			return errors.New("lifecycle stream mismatch")
 		}
-	}
-	if s.project != nil && s.projectedBytes > math.MaxInt64-int64(len(event.projected)+1) {
-		return records.ErrLimit
+		switch records.Kind(row.Kind) {
+		case records.KindGateway, records.KindModelCall, records.KindProviderAttempt:
+		default:
+			return errors.New("lifecycle kind is not this gateway's")
+		}
+		update, err = s.prepareIndex(row, data)
+		if err != nil {
+			return err
+		}
 	}
 	abort := func(cause error) error {
 		if update == nil {
@@ -633,38 +513,6 @@ func (s *Store) recordLocked(collection string, data []byte) error {
 		s.failed = abort(fmt.Errorf("durable journal failed: %w", err))
 		return s.failed
 	}
-	if s.project != nil {
-		s.projectedBytes += int64(len(event.projected) + 1)
-		if !records.CollectionFits(len(s.projectionRecords), s.projectionBytes, len(event.projected)) {
-			s.projectionRecords = nil
-			s.projectionBytes = 0
-		}
-		if len(s.projectionRecords) == 0 {
-			s.projectionFirst = int64(event.Sequence)
-		}
-		s.projectionRecords = append(s.projectionRecords, Event{Sequence: event.Sequence, Collection: event.Collection, projected: event.projected})
-		s.projectionBytes += len(event.projected) + 1
-		if s.projectionError == nil {
-			relative, pathErr := records.CollectionPath(s.projectionFirst)
-			if pathErr != nil {
-				err = pathErr
-			} else {
-				err = projectRecordsForCollection(s.project, filepath.Join(s.Run, filepath.Dir(relative)), s.projectionRecords, collection)
-				if err == nil && ownedTable(event.Collection) {
-					s.appendOwnedRow(event)
-				}
-			}
-			if err != nil {
-				s.projectionError = err
-				if cleanup := abort(nil); cleanup != nil {
-					return cleanup
-				}
-				// Raw diagnostics remain appendable. Lifecycle admission separately
-				// refuses this sticky publication gap, and derived state stays frozen.
-				return nil
-			}
-		}
-	}
 	if update == nil {
 		return nil
 	}
@@ -673,67 +521,6 @@ func (s *Store) recordLocked(collection string, data []byte) error {
 		return s.failed
 	}
 	return nil
-}
-
-// Live writes change only the aggregate and the new event's collection. Replay
-// selects every collection, including ones missed during a projection outage.
-func projectRecordsForCollection(project Projector, base string, events []Event, changed string) error {
-	bodies, err := projectionBodies(base, events, changed)
-	if err != nil {
-		return err
-	}
-	paths := make([]string, 0, len(bodies))
-	for path := range bodies {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	for _, path := range paths {
-		if e := project(path, bodies[path]); e != nil {
-			return e
-		}
-	}
-	return nil
-}
-
-// projectionBodies renders one projection group, keyed by destination-relative
-// path. A single function produces both the bodies the live store writes and the
-// digests replay expects, so the two can never disagree about what a group
-// contains.
-func projectionBodies(base string, events []Event, changed string) (map[string][]byte, error) {
-	groups := map[string][]byte{}
-	for _, event := range events {
-		// A marked row is journal evidence with NO projection target: the leaf file
-		// is written in-process (RecordRaw's caller), and no run-tree collection and
-		// no @events capture row may be derived from it. Its absence here is the
-		// exclusion, so it must be stated here rather than at every call site.
-		if event.Unprojected {
-			continue
-		}
-		line := event.projected
-		if line == nil {
-			rendered, e := projectionRow(event)
-			if e != nil {
-				return nil, e
-			}
-			line = rendered
-		}
-		line = append(append([]byte(nil), line...), '\n')
-		groups["events"] = append(groups["events"], line...)
-		if event.Collection != "events" {
-			groups[event.Collection] = append(groups[event.Collection], line...)
-		}
-	}
-	bodies := map[string][]byte{}
-	for k, body := range groups {
-		if changed != "" && k != "events" && k != changed {
-			continue
-		}
-		if k == "manifest" || k == "instructions" {
-			bodies[filepath.Join(filepath.Dir(filepath.Dir(base)), "@"+k)] = body
-		}
-		bodies[filepath.Join(base, "@"+k)] = body
-	}
-	return bodies, nil
 }
 
 // Payload preserves all redacted bytes; segmentation never truncates content.
@@ -815,16 +602,6 @@ func (s *Store) Payload(data []byte) (Payload, error) {
 	}
 
 	return ref, nil
-}
-
-// SassabyProjector refuses ordinary directories, preventing accidental writes
-// beneath an unmounted mountpoint. It never writes the backing store directly.
-func SassabyProjector(mount string) Projector {
-	destination := SassabyReplayDestination(mount)
-	return destination.Write
-}
-func unescapeMount(s string) string {
-	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\134`, `\`).Replace(s)
 }
 
 // validatePayloads checks every structured payload descriptor before publishing

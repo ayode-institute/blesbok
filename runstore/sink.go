@@ -10,8 +10,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -19,10 +17,6 @@ import (
 	"strings"
 	"time"
 )
-
-// SinkVersion is the only record-sink request version this package writes. A
-// receiver that does not know it must refuse the body rather than guess at it.
-const SinkVersion = 1
 
 // SinkConfig describes one HTTP record sink. Any endpoint that accepts a
 // versioned body and answers 2xx is a sink; nothing about the receiving project
@@ -41,17 +35,6 @@ type SinkConfig struct {
 	// RetryDelay is the first backoff interval; it doubles per attempt. Zero
 	// uses 100ms and a negative value disables waiting.
 	RetryDelay time.Duration
-}
-
-// SinkBody is one collection posted to a sink by SinkProjector. Records are the
-// exact bytes the local projection would have written, so a receiver can verify
-// them by digest and store them without parsing JSON.
-type SinkBody struct {
-	Version    int    `json:"version"`
-	Collection string `json:"collection"`
-	Records    string `json:"records"`
-	Bytes      int    `json:"bytes"`
-	SHA256     string `json:"sha256"`
 }
 
 // poster retries one encoded body against the configured endpoint.
@@ -124,51 +107,6 @@ func postBody(client *http.Client, endpoint, token string, body []byte) error {
 		return fmt.Errorf("status %d", response.StatusCode)
 	}
 	return nil
-}
-
-// SinkProjector posts every collection this run projects to the configured
-// endpoint. It exists for embedders that want the projected collections; the
-// gateway's own -record-sink carries blesbok's event stream instead, which needs
-// no shared schema.
-func SinkProjector(config SinkConfig) Projector {
-	post, endpoint, err := newPoster(config)
-	if err != nil {
-		return func(string, []byte) error { return err }
-	}
-	return func(relative string, records []byte) error {
-		encoded, e := json.Marshal(SinkBody{
-			Version:    SinkVersion,
-			Collection: relative,
-			Records:    string(records),
-			Bytes:      len(records),
-			SHA256:     sha256Hex(records),
-		})
-		if e != nil {
-			return fmt.Errorf("record sink %s encode: %w", endpoint, e)
-		}
-		return post(encoded)
-	}
-}
-
-// Multi projects to every given projector, attempting all of them even when one
-// fails. A sink outage must not stop the local projection, and a local failure
-// must not hide the sink's: the caller reports whichever errors occurred.
-func Multi(projectors ...Projector) Projector {
-	kept := make([]Projector, 0, len(projectors))
-	for _, project := range projectors {
-		if project != nil {
-			kept = append(kept, project)
-		}
-	}
-	return func(relative string, records []byte) error {
-		var failures error
-		for _, project := range kept {
-			if err := project(relative, records); err != nil {
-				failures = errors.Join(failures, err)
-			}
-		}
-		return failures
-	}
 }
 
 func sha256Hex(records []byte) string {

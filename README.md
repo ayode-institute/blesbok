@@ -80,7 +80,7 @@ The build produces `bin/blesbok` and `bin/validate-models`, alongside
 Tests use local fake HTTP
 providers and do not require credentials or paid inference. The filesystem tests
 need a writable, disk-backed home directory; HTTP tests need loopback sockets.
-To exercise a real temporary Sassaby mount and replay (unmounted by the test), run
+To exercise a real temporary Sassaby mount (unmounted by the test), run
 `SASSABY_TEST_BINARY="$(command -v sassaby)" go test ./runstore -run TestSassabyMountIntegration -v`.
 
 ## Configure
@@ -134,7 +134,7 @@ user-level provider cooldown list read by `-resolve-choice`.
 
 ## Validate and run
 
-Mount the structured store only for agent-log mode or legacy replay; a
+Mount the structured store only for agent-log mode; a
 journal-only gateway starts without it. Validate the exact configuration against
 live provider catalogs and launch:
 
@@ -464,12 +464,10 @@ must be separate from the mount. Do not edit its files while mounted.
     └── ...                             virtual @name is backed by @name.jsonl
 ```
 
-**A new gateway run writes no per-run projection.** `<sassaby>/<host>/<date>/<time>-<pid>-<role>/`
-and its `projection-v1/` directory belong to builds before storage v2. Only an
-explicit replay of a legacy run publishes them; the gateway never does
-(`cmd/blesbok/audit.go` opens a journal-only store). The raw journal remains the
-evidence authority, and a new run appends `@session` and `@summary` to the
-agent-log leaf.
+**No gateway run writes a per-run projection.** The legacy Sassaby
+`projection-v1/` tree and replay command were removed (`cmd/blesbok/audit.go`
+opens a journal-only store). The raw journal remains the evidence authority; a
+run appends `@session` and `@summary` to the agent-log leaf only.
 
 Storage v2 is named by three flags and lives outside the mount:
 
@@ -525,49 +523,20 @@ correlation remains inline; unrelated payload fields cannot introduce a review
 relationship. External paths are reference strings, not symlinks outside the
 mount. Retain raw files at their recorded location.
 
-Each raw journal segment is bounded near 4 MiB and at most 64 events. A legacy
-projection version 1 packs independently into
-`projection-v1/s<20-digit-first-sequence>/`: at most 64 rows and 4 MiB minus 256
-bytes, including every line feed. The reserve holds the checked Sassaby metadata
-trailer. Legacy live projection replaced only the aggregate and changed
-collection; new runs write no projection at all. Global sequence numbers never
-reset.
+Each raw journal segment is bounded near 4 MiB and at most 64 events. Global
+sequence numbers never reset.
 
 Admission uses a private, disposable on-disk entity index instead of a lifetime
 in-memory map: the log holds one compact fact per gateway, call and attempt, and
 only its offsets are resident, so memory does not scale with the rows a run
 wrote. The index has hard bounds (`records.IndexMaxEntries`, `records.IndexMaxBytes`)
 and returns a capacity error rather than growing past them. Candidate state is
-reserved before raw commitment and adopted only after the journal commit — and,
-when a projector is configured, its checked projection — succeeds. Actual storage
-failure remains an error. In a projected run, a projection outage poisons typed
-admission while raw diagnostics remain appendable with a visible projection
-error; those unprojected rows never advance the derived accepted state. A
-journal-only run (the storage-v2 gateway) has no projection outage to poison
-admission.
+reserved before raw commitment and adopted only after the journal commit
+succeeds. Actual storage failure remains an error.
 
-`Replay` is a **legacy** recovery tool. It requires a destination with complete
-inventory, checked reads and checked writes. It walks the journal twice: the
-first pass validates every row, every lifecycle transition and every relationship
-and learns exactly which projections must exist; the destination is then
-compared in full before the second pass repairs missing collections. Nothing is
-written until the whole history and the whole destination agree. Conflicting or
-extra projections refuse before any repair. Repeated replay is idempotent. New
-gateway runs never invoke it, and no new run creates a projection.
-
-In a legacy replay, an owned table is DERIVED: replay republishes it from the
-journal rows and repairs a table that differs. The exemption that lets it differ
-without tripping the conflict check is scoped to tables this journal can actually
-derive, so an owned table whose collection never appears in the journal is an
-extra projection and is refused before any repair, exactly like any other.
-`ReplayToUnverifiedSink` is a separate write-only export: success validates raw
-input, not destination recovery. The CLI always uses verified replay against the
-mounted Sassaby namespace. Raw records larger than 2 MiB use `large_record`
-payload references. Each checked compact record is encoded once after raw
-commitment and retained only for its bounded live segment. Replay reconstructs
-and validates every record before writing any collection. Scratch indexes have no
-recovery authority and are rebuilt from raw evidence; no historical projection
-migration is performed.
+The legacy verified replay destination, Sassaby projector and `projection-v1`
+writer were removed. Raw records larger than 2 MiB use `large_record` payload
+references, and the raw journal remains the sole evidence authority.
 
 Version 2 payload descriptors have ordered `ranges` containing `file`, `offset`,
 `bytes` and SHA-256 of each exact range. `files` repeats the ordered path list for
@@ -578,17 +547,14 @@ under `payload/psegments/` append up to 4 MiB, so small stream fragments share
 files. Every range is fsynced before its descriptor may enter the journal. Later
 appends preserve earlier ranges; missing, incomplete, changed or escaping ranges
 are refused. Unreferenced bytes after a crash remain retained but are not reported
-as committed evidence. A damaged committed journal tail fails replay explicitly.
+as committed evidence. A damaged committed journal tail is refused explicitly.
 New gateway `PayloadRef` values carry version 2 and the complete `ranges`, with no
 misleading legacy `file` pointing to a whole shared segment.
 
-Every raw run records `projectionVersion: 1` in `projection-format.json`, so a
-legacy capture says which projection format it was written under. Legacy replay
-requires that exact marker and refuses a capture in any other format before
-writing projections. A new gateway run writes the marker but never a projection.
-Replay neither migrates nor deletes old captures. Existing raw payload readers
-retain their whole-file descriptor interpretation; new writes use ranged
-descriptors. No base64 payload mirror is created.
+Every raw run retains `projection-format.json` with `projectionVersion: 1` for
+raw-layout compatibility, but no projection is written or reconstructed.
+Existing raw payload readers retain their whole-file descriptor interpretation;
+new writes use ranged descriptors. No base64 payload mirror is created.
 There is no payload logging truncation limit in the CLI durable recorder. The
 optional library's legacy file recorder retains its own existing limits unless
 an application supplies durable sinks.
@@ -942,27 +908,13 @@ further requests are refused and provider work is stopped at the next persistenc
 boundary. Inspect stderr, correct the storage problem, and start a new run.
 Sassaby or telemetry failures do not discard raw events: the raw journal remains
 authoritative. A failed agent-log publish is counted (`logFailures`) and never
-aborts a model call. A new run writes no Sassaby projection, so there is nothing
-to rebuild for it. To reconstruct a legacy run's old `projection-v1` view after
-stopping it and restoring the mount:
-
-```sh
-blesbok replay --run-dir "$root/raw/<host-name>/<utc-date>/<utc-time>-<pid>-<agent-role-name>" \
-  --sassaby-root "$root/sassaby"
-```
-
-Payload evidence stays exclusively in raw storage. Version 2 `ranges` identify
-exact bytes in shared payload segments; a legacy projection references the raw
-event containing that descriptor. Legacy `files`/`sassabyFiles` descriptors are
-still validated and readable through `ReadPayload`, but replay does not
-materialize payload bodies in Sassaby. Overlapping descriptors remain
-independently verifiable, including different ranges sharing the same segment
-filename.
-
-Legacy replay validates journal sequence and identity, refuses an active run, and
-replaces structured segment files deterministically; replaying twice does not
-duplicate rows. An incomplete or corrupt journal is an error, never silently
-skipped. Keep raw evidence and the Sassaby backing store in your backup policy.
+aborts a model call. No Sassaby projection is written, so there is nothing to
+rebuild for a new run, and the legacy replay command has been removed. Payload
+evidence stays exclusively in raw storage. Version 2 `ranges` identify exact
+bytes in shared payload segments; legacy `files`/`sassabyFiles` descriptors
+remain validated and readable through `ReadPayload`. Overlapping descriptors
+remain independently verifiable, including different ranges sharing the same
+segment filename. Keep raw evidence in your backup policy.
 
 Raw means protocol evidence before analytical transformation, **after redaction**.
 Gateway/provider credential values, sensitive HTTP headers, and recognized secret
@@ -991,7 +943,7 @@ The importable packages are documented in full on pkg.go.dev:
 | Package | What it provides |
 |---|---|
 | [`modelrouter`](https://pkg.go.dev/github.com/ayode-institute/blesbok/modelrouter) | Routing, streaming guards, context/output budgets, cancellation, provider availability and cooldowns, credential resolution, catalog validation and diagnostics |
-| [`runstore`](https://pkg.go.dev/github.com/ayode-institute/blesbok/runstore) | The raw journal, redacted payload capture, journal-only lifecycle admission, checked legacy replay and the optional structured projection |
+| [`runstore`](https://pkg.go.dev/github.com/ayode-institute/blesbok/runstore) | The raw journal, redacted payload capture and journal-only lifecycle admission |
 | [`records`](https://pkg.go.dev/github.com/ayode-institute/blesbok/records) | The schemaVersion-1 record envelope, correlation wire value, lifecycle transitions and verifier |
 | [`durableroot`](https://pkg.go.dev/github.com/ayode-institute/blesbok/durableroot) | Persistent-path validation |
 

@@ -8,12 +8,8 @@ package records
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -385,70 +381,6 @@ func TestValidateHistoryOrdersAndDeduplicates(t *testing.T) {
 	}
 	if err = ValidateHistory([]Record{gateway, conflicting}); err == nil {
 		t.Fatal("one event identity with two contents accepted")
-	}
-}
-
-func TestCollectionLimitsAndPath(t *testing.T) {
-	if !CollectionFits(0, 0, 128) {
-		t.Fatal("a first small row does not fit")
-	}
-	if CollectionFits(CollectionRecords, 0, 128) {
-		t.Fatal("row past the record bound accepted")
-	}
-	if CollectionFits(0, CollectionBytes, 128) {
-		t.Fatal("row past the byte bound accepted")
-	}
-	if CollectionFits(0, 0, MaxRecordBytes+1) {
-		t.Fatal("oversized record accepted")
-	}
-	path, err := CollectionPath(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if path != filepath.Join(ProjectionRoot, "s00000000000000000001", "@events") {
-		t.Fatalf("unexpected collection path: %s", path)
-	}
-	if _, err = CollectionPath(0); err == nil {
-		t.Fatal("zero first sequence accepted")
-	}
-}
-
-func TestReadCollectionVerifiesTheMountsTrailer(t *testing.T) {
-	row, err := Encode(testGateway())
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "@events")
-	body := append(append([]byte(nil), row...), '\n')
-	// The mount appends this trailer; it is the only record of what it accepted,
-	// so a reader that ignored it would accept a silently rewritten file.
-	sum := sha256.Sum256(body)
-	trailer := `{"_metadata":{"fileVersion":"` + hex.EncodeToString(sum[:]) + `"}}` + "\n"
-	if err = os.WriteFile(path, append(append([]byte(nil), body...), trailer...), 0600); err != nil {
-		t.Fatal(err)
-	}
-	count := 0
-	if err = ReadCollection(t.Context(), path, func(got []byte) error {
-		count++
-		if !bytes.Equal(got, row) {
-			return errors.New("row changed")
-		}
-		return nil
-	}); err != nil || count != 1 {
-		t.Fatalf("valid collection refused: %v rows=%d", err, count)
-	}
-	if err = os.WriteFile(path, append(append([]byte(nil), body...), `{"_metadata":{"fileVersion":"`+strings.Repeat("0", 64)+`"}}`+"\n"...), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err = ReadCollection(t.Context(), path, func([]byte) error { return nil }); err == nil {
-		t.Fatal("rewritten collection accepted")
-	}
-	if err = os.WriteFile(filepath.Join(dir, "broken"), []byte("not json\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err = ReadCollection(t.Context(), filepath.Join(dir, "broken"), func([]byte) error { return nil }); err == nil {
-		t.Fatal("unreadable collection accepted")
 	}
 }
 

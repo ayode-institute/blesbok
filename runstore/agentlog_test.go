@@ -228,7 +228,7 @@ func TestCanonicalPayloadIsTheJournalDataMember(t *testing.T) {
 	if again, err := canonicalLeafPayload(identity, canonical); err != nil || !bytes.Equal(again, canonical) {
 		t.Fatalf("canonicalisation is not idempotent: %s %v", again, err)
 	}
-	store, err := New(t.TempDir(), "atlas", identity, nil)
+	store, err := New(t.TempDir(), "atlas", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestCanonicalPayloadRefusesWhatTheRowCannotCarry(t *testing.T) {
 // The four agent-log collections are journaled marked; nothing else is, in either
 // direction.
 func TestRecordRawIsTheOnlyWayIntoTheAgentLog(t *testing.T) {
-	store, err := New(t.TempDir(), "atlas", identity, nil)
+	store, err := New(t.TempDir(), "atlas", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,10 +308,9 @@ func TestRecordRawIsTheOnlyWayIntoTheAgentLog(t *testing.T) {
 	}
 }
 
-// F11/VO6, live half: a marked row leaves the run tree exactly as it was.
+// F11/VO6: RecordRaw appends a marked journal row without projecting it.
 func TestRecordRawProjectsNothing(t *testing.T) {
-	project := newCaptureProjector()
-	store, err := New(t.TempDir(), "atlas", identity, project.project)
+	store, err := New(t.TempDir(), "atlas", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,99 +318,40 @@ func TestRecordRawProjectsNothing(t *testing.T) {
 	if err := store.Record("events", map[string]any{"kind": "initialized"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(project.paths) == 0 {
-		t.Fatal("the control row projected nothing")
-	}
-	before := map[string]string{}
-	for path, sum := range project.paths {
-		before[path] = sum
-	}
-	order := len(project.order)
 	for _, collection := range AgentLogCollections {
 		if _, _, err := store.RecordRaw(collection, []byte(`{"kind":"row"}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(project.paths) != len(before) || len(project.order) != order {
-		t.Fatalf("marked rows wrote the run tree: %v", project.paths)
+	files, err := filepath.Glob(filepath.Join(store.Dir, "journal", "*.jsonl"))
+	if err != nil || len(files) == 0 {
+		t.Fatal("no journal written", err)
 	}
-	for path, sum := range before {
-		if project.paths[path] != sum {
-			t.Fatalf("%s changed after a marked row", path)
-		}
+	body, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte(`"unprojected":true`)) || !bytes.Contains(body, []byte(`"kind":"initialized"`)) {
+		t.Fatalf("journal did not retain marked and unmarked rows: %s", body)
 	}
 }
 
-// F11/VO6, replay half, and F11c: the inventory replay expects equals the control
-// run's, and a marked row that lost its marker is REFUSED rather than projected.
-func TestReplayExcludesMarkedRowsAndRefusesAMissingMarker(t *testing.T) {
-	base := t.TempDir()
-	withLog, err := New(filepath.Join(base, "with"), "atlas", identity, nil)
+// F11c: a marked row missing its marker is still a different journal shape.
+func TestMarkedRowsCarryTheirMarker(t *testing.T) {
+	store, err := New(t.TempDir(), "atlas", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := withLog.Record("events", map[string]any{"kind": "initialized"}); err != nil {
+	defer store.Close()
+	if err := store.Record("events", map[string]any{"kind": "initialized"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, collection := range AgentLogCollections {
-		if _, _, err := withLog.RecordRaw(collection, []byte(`{"kind":"row"}`)); err != nil {
+		if _, _, err := store.RecordRaw(collection, []byte(`{"kind":"row"}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := withLog.Record("events", map[string]any{"kind": "stopped"}); err != nil {
-		t.Fatal(err)
-	}
-	logDir := withLog.Dir
-	if err := withLog.Close(); err != nil {
-		t.Fatal(err)
-	}
-	control, err := New(filepath.Join(base, "control"), "atlas", identity, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := control.Record("events", map[string]any{"kind": "initialized"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := control.Record("events", map[string]any{"kind": "stopped"}); err != nil {
-		t.Fatal(err)
-	}
-	controlDir := control.Dir
-	if err := control.Close(); err != nil {
-		t.Fatal(err)
-	}
-	replayTree := func(dir string) *memoryReplayDestination {
-		destination := &memoryReplayDestination{rows: map[string][]byte{}}
-		if err := Replay(dir, destination); err != nil {
-			t.Fatalf("replay %s: %v", dir, err)
-		}
-		return destination
-	}
-	fromLog, fromControl := replayTree(logDir), replayTree(controlDir)
-	// The run NAME differs between the two runs, so compare the collection
-	// inventory by suffix: the marked run must produce no collection the control
-	// run did not.
-	for path := range fromLog.rows {
-		if strings.Contains(path, "/@provider") || strings.Contains(path, "/@liveness") ||
-			strings.Contains(path, "/@session") || strings.Contains(path, "/@summary") {
-			t.Fatalf("replay published an agent-log collection: %s", path)
-		}
-	}
-	if len(fromLog.rows) != len(fromControl.rows) {
-		t.Fatalf("marked run published %d files, control %d", len(fromLog.rows), len(fromControl.rows))
-	}
-	// The @events stream carries no marked row.
-	for path, body := range fromLog.rows {
-		if !strings.HasSuffix(path, "@events") {
-			continue
-		}
-		for _, word := range AgentLogCollections {
-			if bytes.Contains(body, []byte(`"collection":"`+word+`"`)) {
-				t.Fatalf("@events carries a %s row: %s", word, body)
-			}
-		}
-	}
-	// The mutation: drop the marker from one marked line and replay must refuse.
-	segments, err := filepath.Glob(filepath.Join(logDir, "journal", "*.jsonl"))
+	segments, err := filepath.Glob(filepath.Join(store.Dir, "journal", "*.jsonl"))
 	if err != nil || len(segments) == 0 {
 		t.Fatal(err)
 	}
@@ -419,16 +359,10 @@ func TestReplayExcludesMarkedRowsAndRefusesAMissingMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutated := bytes.Replace(data, []byte(`,"unprojected":true`), nil, 1)
-	if bytes.Equal(mutated, data) {
-		t.Fatal("no marker to remove")
-	}
-	if err := os.WriteFile(segments[0], mutated, 0600); err != nil {
-		t.Fatal(err)
-	}
-	destination := &memoryReplayDestination{rows: map[string][]byte{}}
-	if err := Replay(logDir, destination); err == nil {
-		t.Fatal("replay accepted a marked row that lost its marker")
+	for _, collection := range AgentLogCollections {
+		if !bytes.Contains(data, []byte(`"collection":"`+collection+`","data":{"kind":"row"},"unprojected":true`)) {
+			t.Fatalf("marked row for %s missing: %s", collection, data)
+		}
 	}
 }
 
@@ -541,7 +475,7 @@ func TestRecordSinkForwardsMarkedRowsVerbatim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := New(t.TempDir(), "atlas", identity, nil)
+	store, err := New(t.TempDir(), "atlas", identity)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,15 +9,12 @@ package runstore
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/ayode-institute/blesbok/records"
 )
 
 func identity(b []byte) ([]byte, error) { return b, nil }
@@ -47,7 +44,7 @@ func writeManifest(t *testing.T, path string, m Instructions) {
 }
 func TestSnapshotPreservesClosureAndFreezesBytes(t *testing.T) {
 	path, _ := testManifest(t)
-	s, e := New(t.TempDir(), "atlas", identity, nil)
+	s, e := New(t.TempDir(), "atlas", identity)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -92,7 +89,7 @@ func TestSnapshotRefusesInvalidBundles(t *testing.T) {
 				m.Sources[0].Revision = "nonexistent"
 			}
 			writeManifest(t, path, m)
-			s, e := New(t.TempDir(), "atlas", identity, nil)
+			s, e := New(t.TempDir(), "atlas", identity)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -106,48 +103,24 @@ func TestSnapshotRefusesInvalidBundles(t *testing.T) {
 		})
 	}
 }
-func TestProjectionOutageReplayAndIdentity(t *testing.T) {
+func TestRunIdentityIsUnique(t *testing.T) {
 	root := t.TempDir()
-	s, e := New(root, "atlas", identity, func(string, []byte) error { return errors.New("offline") })
-	if e != nil {
-		t.Fatal(e)
+	s, err := New(root, "atlas", identity)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if e = s.Record("requests", map[string]any{"req_id": "one"}); e != nil {
-		t.Fatal(e)
-	}
-	if s.Err() != nil || s.ProjectionError() == nil {
-		t.Fatal("projection outage confused with lost journal")
-	}
-	if e = ReplayToUnverifiedSink(s.Dir, func(string, []byte) error { return nil }); e == nil {
-		t.Fatal("replayed a live run")
-	}
-	s.Close()
-	output := map[string]string{}
-	project := func(path string, data []byte) error { output[path] = string(data); return nil }
-	if e = ReplayToUnverifiedSink(s.Dir, project); e != nil {
-		t.Fatal(e)
-	}
-	first := output[filepath.Join(s.Run, records.ProjectionRoot, "s00000000000000000001", "@events")]
-	if !strings.Contains(first, `"sequence":1`) {
-		t.Fatal("event missing")
-	}
-	if e = ReplayToUnverifiedSink(s.Dir, project); e != nil {
-		t.Fatal(e)
-	}
-	if output[filepath.Join(s.Run, records.ProjectionRoot, "s00000000000000000001", "@events")] != first {
-		t.Fatal("replay duplicated events")
-	}
-	other, e := New(root, "atlas", identity, nil)
-	if e != nil {
-		t.Fatal(e)
+	other, err := New(root, "atlas", identity)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer other.Close()
 	if other.Run == s.Run {
 		t.Fatal("run collided")
 	}
+	s.Close()
 }
 func TestPayloadIsNotTruncated(t *testing.T) {
-	s, e := New(t.TempDir(), "atlas", identity, nil)
+	s, e := New(t.TempDir(), "atlas", identity)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -173,7 +146,7 @@ func TestPayloadIsNotTruncated(t *testing.T) {
 	}
 }
 func TestJournalFailureStopsAdmission(t *testing.T) {
-	s, e := New(t.TempDir(), "atlas", identity, nil)
+	s, e := New(t.TempDir(), "atlas", identity)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -183,13 +156,8 @@ func TestJournalFailureStopsAdmission(t *testing.T) {
 		t.Fatal("write failure was hidden")
 	}
 }
-func TestSassabyRejectsOrdinaryDirectory(t *testing.T) {
-	if e := SassabyProjector(t.TempDir())("atlas/run/@events", []byte("{}\n")); e == nil {
-		t.Fatal("wrote under an unmounted path")
-	}
-}
 func TestConcurrentRecordsHaveContiguousSequence(t *testing.T) {
-	s, e := New(t.TempDir(), "atlas", identity, nil)
+	s, e := New(t.TempDir(), "atlas", identity)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -205,9 +173,6 @@ func TestConcurrentRecordsHaveContiguousSequence(t *testing.T) {
 	}
 	wg.Wait()
 	s.Close()
-	if e = ReplayToUnverifiedSink(s.Dir, func(string, []byte) error { return nil }); e != nil {
-		t.Fatal(e)
-	}
 }
 
 func TestRunPathUTCLayout(t *testing.T) {
@@ -232,48 +197,10 @@ func TestRunPathUTCLayout(t *testing.T) {
 	}
 }
 
-func TestReplayHistoricalRun(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "raw", "atlas", "rhistorical")
-	event := Event{Version: 1, Router: "atlas", Run: "rhistorical", Sequence: 1, Collection: "events", Data: json.RawMessage(`{"kind":"old"}`)}
-	data, _ := json.Marshal(event)
-	if e := SyncWrite(filepath.Join(dir, "journal", segmentName(0)+".jsonl"), append(data, '\n')); e != nil {
-		t.Fatal(e)
-	}
-	writes := 0
-	if e := ReplayToUnverifiedSink(dir, func(string, []byte) error { writes++; return nil }); e == nil || writes != 0 {
-		t.Fatalf("historical rewrite permitted: %v writes=%d", e, writes)
-	}
-
-}
-
-func TestReplayRefusesMissingPayloadBeforeProjection(t *testing.T) {
-	s, err := New(t.TempDir(), "assistant", identity, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Record("events", map[string]any{"body": strings.Repeat("x", 3<<20)}); err != nil {
-		t.Fatal(err)
-	}
-	dir := s.Dir
-	s.Close()
-	files, _ := filepath.Glob(filepath.Join(dir, "payload", "*", "*.bin"))
-	if len(files) == 0 {
-		t.Fatal("missing fixture payload")
-	}
-	if err := os.Remove(files[0]); err != nil {
-		t.Fatal(err)
-	}
-	published := false
-	err = ReplayToUnverifiedSink(dir, func(string, []byte) error { published = true; return nil })
-	if err == nil || published {
-		t.Fatalf("err=%v published=%v", err, published)
-	}
-}
-
 func TestPayloadValidationRefusesCorruptionAndEscape(t *testing.T) {
 	for _, mode := range []string{"checksum", "size", "escape", "descriptor"} {
 		t.Run(mode, func(t *testing.T) {
-			s, err := New(t.TempDir(), "assistant", identity, nil)
+			s, err := New(t.TempDir(), "assistant", identity)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -308,73 +235,6 @@ func TestPayloadValidationRefusesCorruptionAndEscape(t *testing.T) {
 	}
 }
 
-func TestLiveProjectionBoundsWorkAndMatchesReplay(t *testing.T) {
-	live := map[string]string{}
-	writes := map[string]int{}
-	s, err := New(t.TempDir(), "atlas", identity, func(path string, data []byte) error {
-		live[path] = string(data)
-		writes[path]++
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	for _, collection := range []string{"manifest", "instructions", "requests"} {
-		if err := s.Record(collection, map[string]any{"kind": "initial"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	initial := map[string]int{}
-	for path, n := range writes {
-		initial[path] = n
-	}
-	// Thousands of small progress events must not grow each replacement forever
-	// or repeatedly rewrite unchanged instruction and request collections.
-	for i := 0; i < 1000; i++ {
-		if err := s.Record("progress", map[string]any{"value": i}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for path, n := range initial {
-		if strings.HasSuffix(path, "@events") {
-			continue
-		}
-		if writes[path] != n {
-			t.Errorf("unchanged collection rewritten %d times: %s", writes[path]-n, path)
-		}
-	}
-	count := 0
-	for path, value := range live {
-		if !strings.HasSuffix(path, "@events") {
-			continue
-		}
-		n := strings.Count(value, "\n")
-		if n > 64 {
-			t.Errorf("unbounded event replacement: %d events in %s", n, path)
-		}
-		count += n
-	}
-	if count != 1003 {
-		t.Fatalf("lost events: %d", count)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	replay := map[string]string{}
-	if err := ReplayToUnverifiedSink(s.Dir, func(path string, data []byte) error { replay[path] = string(data); return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if len(live) != len(replay) {
-		t.Fatalf("collection count differs: live %d replay %d", len(live), len(replay))
-	}
-	for path, value := range live {
-		if replay[path] != value {
-			t.Errorf("replay differs: %s", path)
-		}
-	}
-}
-
 // The frame collections are written through the page cache: a reader sees them
 // immediately, and a decision row still takes the synced path.
 func TestStreamCollectionsAreWrittenWithoutASync(t *testing.T) {
@@ -383,7 +243,7 @@ func TestStreamCollectionsAreWrittenWithoutASync(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := func(body []byte) ([]byte, error) { return body, nil }
-	store, err := New(dir, "router-1", identity, nil)
+	store, err := New(dir, "router-1", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +277,7 @@ func TestSnapshotCarriesGitStderr(t *testing.T) {
 	path, m := testManifest(t)
 	m.Sources[0].Revision = "nonexistent"
 	writeManifest(t, path, m)
-	s, e := New(t.TempDir(), "atlas", identity, nil)
+	s, e := New(t.TempDir(), "atlas", identity)
 	if e != nil {
 		t.Fatal(e)
 	}

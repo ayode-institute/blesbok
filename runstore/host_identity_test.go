@@ -8,7 +8,6 @@
 package runstore
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,10 +16,8 @@ import (
 	"github.com/ayode-institute/blesbok/records"
 )
 
-func TestReferencesUseOpaqueHostAcrossReplay(t *testing.T) {
-	root := t.TempDir()
-	var first, again []byte
-	s, err := New(root, "fixture", func(b []byte) ([]byte, error) { return b, nil }, func(_ string, b []byte) error { first = append(first, b...); return nil })
+func TestReferencesUseOpaqueHost(t *testing.T) {
+	s, err := New(t.TempDir(), "fixture", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,26 +46,19 @@ func TestReferencesUseOpaqueHostAcrossReplay(t *testing.T) {
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var firstRow records.Record
-	for _, line := range strings.Split(string(first), "\n") {
-		if line == "" || strings.Contains(line, `"_metadata"`) {
-			continue
-		}
-		if err = json.Unmarshal([]byte(line), &firstRow); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if firstRow.CaptureEvent == nil || firstRow.CaptureEvent.Artifact.Host != hostID {
-		t.Fatal("capture reference host is not opaque host identity")
-	}
-	if err = ReplayToUnverifiedSink(dir, func(_ string, b []byte) error { again = append(again, b...); return nil }); err != nil {
+	files, err := filepath.Glob(filepath.Join(dir, "journal", "*.jsonl"))
+	if err != nil || len(files) == 0 {
 		t.Fatal(err)
 	}
-	if string(first) != string(again) {
-		t.Fatal("host binding changed during replay")
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(string(first), strings.TrimSpace(string(machine))) {
-		t.Fatal("machine identity leaked into projection")
+	if !strings.Contains(string(raw), `"hostId":"`+hostID+`"`) {
+		t.Fatal("journal row does not carry opaque host identity")
+	}
+	if strings.Contains(string(raw), strings.TrimSpace(string(machine))) {
+		t.Fatal("machine identity leaked into journal")
 	}
 	hostDirectory, err := os.Hostname()
 	if err != nil {

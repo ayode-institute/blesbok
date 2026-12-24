@@ -38,7 +38,7 @@ func agentLogFixture(t *testing.T) (agentLogOptions, *runstore.Store) {
 		t.Fatal(err)
 	}
 	readyFile := filepath.Join(t.TempDir(), "ready.json")
-	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity, nil)
+	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func openFixture(t *testing.T) (*agentLog, *runstore.Store) {
 // claim client as one already opened.
 func agentLogFixtureFor(t *testing.T, previous *agentLog) (agentLogOptions, *runstore.Store) {
 	t.Helper()
-	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity, nil)
+	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity)
 	if err != nil {
 		t.Fatal(err)
 	}

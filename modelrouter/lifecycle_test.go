@@ -7,7 +7,6 @@
 package modelrouter
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -263,9 +262,7 @@ func TestLifecycleFailedDeliveryNeverCompletesCall(t *testing.T) {
 }
 
 func TestLifecycleRealJournalAcrossManyCallsAndReplay(t *testing.T) {
-	projected := map[string][]byte{}
-	project := func(path string, b []byte) error { projected[path] = bytes.Clone(b); return nil }
-	store, e := runstore.New(t.TempDir(), "orchestrator", func(b []byte) ([]byte, error) { return b, nil }, project)
+	store, e := runstore.New(t.TempDir(), "orchestrator", func(b []byte) ([]byte, error) { return b, nil })
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -321,36 +318,5 @@ func TestLifecycleRealJournalAcrossManyCallsAndReplay(t *testing.T) {
 	}
 	if e = records.ValidateHistory(rows); e != nil {
 		t.Fatal(e)
-	}
-	var aggregate []records.Record
-	for path, b := range projected {
-		if !strings.HasSuffix(path, "/@events") {
-			continue
-		}
-		for _, line := range bytes.Split(bytes.TrimSpace(b), []byte{'\n'}) {
-			r, e := records.Decode(line)
-			if e != nil {
-				t.Fatal(e)
-			}
-			aggregate = append(aggregate, r)
-		}
-	}
-	// A mixed lifecycle/capture history must admit cleanly: the two row families
-	// share one stream and one sequence, so a validator that treated them as
-	// separate histories would report a conflict here.
-	if e = records.ValidateHistory(aggregate); e != nil {
-		t.Fatal(e)
-	}
-	before := map[string][]byte{}
-	for path, b := range projected {
-		before[path] = bytes.Clone(b)
-	}
-	if e = runstore.ReplayToUnverifiedSink(store.Dir, project); e != nil {
-		t.Fatal(e)
-	}
-	for path, b := range before {
-		if !bytes.Equal(b, projected[path]) {
-			t.Fatal("replay changed lifecycle projection")
-		}
 	}
 }

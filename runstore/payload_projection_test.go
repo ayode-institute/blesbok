@@ -9,35 +9,12 @@ package runstore
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"github.com/ayode-institute/blesbok/records"
-	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 )
 
-func verifyProjection(t *testing.T, data []byte) {
-	t.Helper()
-	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
-		row, err := records.Decode(line)
-		if err != nil || row.CaptureEvent == nil {
-			t.Fatal("invalid shared capture reference", err)
-		}
-		ref := row.CaptureEvent.Artifact
-		f, err := os.Open(ref.Path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := io.ReadAll(io.NewSectionReader(f, ref.Offset, ref.Length))
-		f.Close()
-		if err != nil || int64(len(raw)) != ref.Length || digest(raw) != ref.SHA256 {
-			t.Fatal("projection reference differs from raw event")
-		}
-	}
-}
 func legacyPayload(t *testing.T, s *Store, data []byte) Payload {
 	t.Helper()
 	name := filepath.Join("payload", "plegacy", "s"+strings.NewReplacer("0", "g", "1", "h", "2", "i", "3", "j", "4", "k", "5", "l", "6", "m", "7", "n", "8", "o", "9", "p").Replace(digest(data))+".bin")
@@ -46,70 +23,36 @@ func legacyPayload(t *testing.T, s *Store, data []byte) Payload {
 	}
 	return Payload{Files: []string{name}, SassabyFiles: []string{payloadProjectionPath(name)}, Bytes: len(data), SHA256: digest(data)}
 }
-func TestPayloadProjectionAndLegacyReplay(t *testing.T) {
+
+func TestPayloadReadAndLegacyDescriptors(t *testing.T) {
+	s, err := New(t.TempDir(), "reviewer", identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	data := bytes.Repeat([]byte("evidence"), 400000)
 	for _, legacy := range []bool{false, true} {
-		t.Run(map[bool]string{false: "ranges", true: "legacy"}[legacy], func(t *testing.T) {
-			projected := map[string]string{}
-			project := func(name string, data []byte) error {
-				verifyProjection(t, data)
-				projected[name] = string(data)
-				return nil
-			}
-			s, err := New(t.TempDir(), "reviewer", identity, project)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			data := bytes.Repeat([]byte("evidence"), 400000)
-			ref, err := s.Payload(data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if legacy {
-				ref = legacyPayload(t, s, data)
-			}
-			got, err := ReadPayload(s.Dir, ref)
-			if err != nil || !bytes.Equal(got, data) {
-				t.Fatal("raw reconstruction failed", err)
-			}
-			if err = s.Record("payloads", map[string]any{"payload": ref}); err != nil {
-				t.Fatal(err)
-			}
-			if len(projected) != 2 {
-				t.Fatal("unexpected payload mirror", len(projected))
-			}
-			for _, text := range projected {
-				if len(text) > 2048 || strings.Contains(text, "base64") {
-					t.Fatal("bulky projection")
-				}
-			}
-			before := map[string]string{}
-			for k, v := range projected {
-				before[k] = v
-			}
-			s.Close()
-			for i := 0; i < 2; i++ {
-				if err = ReplayToUnverifiedSink(s.Dir, project); err != nil {
-					t.Fatal(err)
-				}
-				if !reflect.DeepEqual(before, projected) {
-					t.Fatal("replay changed projection")
-				}
-			}
-			if err = os.WriteFile(filepath.Join(s.Dir, ref.Files[0]), []byte("changed"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			published := false
-			if err = ReplayToUnverifiedSink(s.Dir, func(string, []byte) error { published = true; return nil }); err == nil || published {
-				t.Fatal("corruption published", err)
-			}
-		})
+		ref, err := s.Payload(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if legacy {
+			ref = legacyPayload(t, s, data)
+		}
+		got, err := ReadPayload(s.Dir, ref)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatal("raw reconstruction failed", err)
+		}
+		if err = s.Record("payloads", map[string]any{"payload": ref}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
+
 func TestRangeFailuresAndAppendStability(t *testing.T) {
 	for _, mode := range []string{"offset", "length", "hash", "missing", "symlink", "incomplete", "version", "projection"} {
 		t.Run(mode, func(t *testing.T) {
-			s, err := New(t.TempDir(), "reviewer", identity, nil)
+			s, err := New(t.TempDir(), "reviewer", identity)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -151,57 +94,9 @@ func TestRangeFailuresAndAppendStability(t *testing.T) {
 		})
 	}
 }
-func TestProjectionInterruptedReplayAndIncompleteJournal(t *testing.T) {
-	s, err := New(t.TempDir(), "reviewer", identity, func(string, []byte) error { return errors.New("offline") })
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 130; i++ {
-		if err = s.Record("events", map[string]int{"n": i}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if s.ProjectionError() == nil || s.Err() != nil {
-		t.Fatal("projection outage not recoverable")
-	}
-	s.Close()
-	n := 0
-	if err = ReplayToUnverifiedSink(s.Dir, func(string, []byte) error {
-		n++
-		if n == 2 {
-			return errors.New("interrupted")
-		}
-		return nil
-	}); err == nil {
-		t.Fatal("interruption hidden")
-	}
-	result := map[string]string{}
-	project := func(path string, data []byte) error {
-		verifyProjection(t, data)
-		result[path] = string(data)
-		return nil
-	}
-	if err = ReplayToUnverifiedSink(s.Dir, project); err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 3 {
-		t.Fatal("lost replay segments")
-	}
-	if err = ReplayToUnverifiedSink(s.Dir, project); err != nil {
-		t.Fatal(err)
-	}
-	last := filepath.Join(s.Dir, "journal", segmentName(2)+".jsonl")
-	f, _ := os.OpenFile(last, os.O_APPEND|os.O_WRONLY, 0600)
-	f.WriteString(`{"incomplete":`)
-	f.Close()
-	called := false
-	if err = ReplayToUnverifiedSink(s.Dir, func(string, []byte) error { called = true; return nil }); err == nil || called {
-		t.Fatal("incomplete tail published")
-	}
-}
+
 func TestTenThousandChunksBoundedStorage(t *testing.T) {
-	projected := map[string][]byte{}
-	s, err := New(t.TempDir(), "reviewer", identity, func(path string, data []byte) error { projected[path] = append([]byte(nil), data...); return nil })
+	s, err := New(t.TempDir(), "reviewer", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +113,7 @@ func TestTenThousandChunksBoundedStorage(t *testing.T) {
 	s.Close()
 	payloads, _ := filepath.Glob(filepath.Join(s.Dir, "payload", "*", "*.bin"))
 	journals, _ := filepath.Glob(filepath.Join(s.Dir, "journal", "*.jsonl"))
-	var payloadBytes, journalBytes, projectedBytes int64
+	var payloadBytes, journalBytes int64
 	for _, path := range payloads {
 		info, _ := os.Stat(path)
 		payloadBytes += info.Size()
@@ -227,23 +122,14 @@ func TestTenThousandChunksBoundedStorage(t *testing.T) {
 		info, _ := os.Stat(path)
 		journalBytes += info.Size()
 	}
-	for _, data := range projected {
-		projectedBytes += int64(len(data))
-		verifyProjection(t, data)
+	if len(payloads) != 2 || len(journals) != 157 || payloadBytes != 5120000 {
+		t.Fatal("unbounded file counts", len(payloads), len(journals), payloadBytes)
 	}
-	if len(payloads) != 2 || len(journals) != 157 || len(projected) != 314 || payloadBytes != 5120000 {
-		t.Fatal("unbounded file counts", len(payloads), len(journals), len(projected), payloadBytes)
-	}
-	t.Logf("chunks=10000 payload_files=%d journal_files=%d projection_files=%d raw_payload_bytes=%d raw_journal_bytes=%d projection_bytes=%d legacy_payload_files=10000 legacy_payload_projection_files=10000", len(payloads), len(journals), len(projected), payloadBytes, journalBytes, projectedBytes)
-	if err = ReplayToUnverifiedSink(s.Dir, func(_ string, data []byte) error { verifyProjection(t, data); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	t.Logf("chunks=10000 payload_files=%d journal_files=%d raw_payload_bytes=%d raw_journal_bytes=%d", len(payloads), len(journals), payloadBytes, journalBytes)
 }
 
-// A process may stop after durable payload append but before publishing its
-// descriptor. Replay must preserve committed evidence and ignore orphan bytes.
 func TestCrashBetweenPayloadAppendAndJournalPublication(t *testing.T) {
-	s, err := New(t.TempDir(), "reviewer", identity, nil)
+	s, err := New(t.TempDir(), "reviewer", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,11 +145,7 @@ func TestCrashBetweenPayloadAppendAndJournalPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	// Simulate an incomplete orphan append. No committed range includes it.
 	if err = os.Truncate(filepath.Join(s.Dir, orphan.Files[0]), int64(ref.Bytes+3)); err != nil {
-		t.Fatal(err)
-	}
-	if err = ReplayToUnverifiedSink(s.Dir, func(_ string, data []byte) error { verifyProjection(t, data); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	got, err := ReadPayload(s.Dir, ref)
@@ -273,17 +155,12 @@ func TestCrashBetweenPayloadAppendAndJournalPublication(t *testing.T) {
 	if _, err = ReadPayload(s.Dir, orphan); err == nil {
 		t.Fatal("incomplete orphan appears complete")
 	}
-	// Once a published range is damaged, the entire replay must refuse publication.
-	os.Truncate(filepath.Join(s.Dir, ref.Files[0]), 3)
-	called := false
-	if err = ReplayToUnverifiedSink(s.Dir, func(string, []byte) error { called = true; return nil }); err == nil || called {
-		t.Fatal("damaged committed range published")
-	}
 }
+
 func TestOverlappingRangesAndLegacyParts(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ranges", true: "legacy"}[legacy], func(t *testing.T) {
-			s, err := New(t.TempDir(), "reviewer", identity, nil)
+			s, err := New(t.TempDir(), "reviewer", identity)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -311,22 +188,12 @@ func TestOverlappingRangesAndLegacyParts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			s.Close()
-			if err = ReplayToUnverifiedSink(s.Dir, func(_ string, data []byte) error { verifyProjection(t, data); return nil }); err != nil {
-				t.Fatal(err)
-			}
 		})
 	}
 }
 
-func TestProjectionScalarBudgetAndJournalAppendPosition(t *testing.T) {
-	s, err := New(t.TempDir(), "reviewer", identity, func(_ string, data []byte) error {
-		if len(data) > 2048 {
-			t.Fatal("unbounded projection scalar")
-		}
-		verifyProjection(t, data)
-		return nil
-	})
+func TestJournalAppendPositionRefused(t *testing.T) {
+	s, err := New(t.TempDir(), "reviewer", identity)
 	if err != nil {
 		t.Fatal(err)
 	}

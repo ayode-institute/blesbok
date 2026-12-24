@@ -17,7 +17,7 @@ import (
 
 func TestCollectionReaderDiscoversNestedRunsAndKeepsOrder(t *testing.T) {
 	root := t.TempDir()
-	s, err := New(root, "assistant", identity, nil)
+	s, err := New(root, "assistant", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestCollectionReaderDiscoversNestedRunsAndKeepsOrder(t *testing.T) {
 	}
 }
 func TestCollectionReaderLargePayloadAndCorruption(t *testing.T) {
-	s, err := New(t.TempDir(), "assistant", identity, nil)
+	s, err := New(t.TempDir(), "assistant", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
