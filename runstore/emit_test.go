@@ -67,7 +67,7 @@ func TestEventSinkConfigurationIsCheckedAtStartup(t *testing.T) {
 // and a sink failure is reported on its own — the run keeps working and the
 // local projection keeps running.
 func TestStoreDeliversEachCommittedLineAndSurvivesAFailedSink(t *testing.T) {
-	s, err := New(t.TempDir(), "atlas", identity, func(string, []byte) error { return nil })
+	s, err := New(t.TempDir(), "atlas", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestStoreDeliversEachCommittedLineAndSurvivesAFailedSink(t *testing.T) {
 		t.Fatalf("delivered = %v", delivered)
 	}
 
-	failing, err := New(t.TempDir(), "atlas", identity, func(string, []byte) error { return nil })
+	failing, err := New(t.TempDir(), "atlas", identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,8 +100,7 @@ func TestStoreDeliversEachCommittedLineAndSurvivesAFailedSink(t *testing.T) {
 	if failing.SinkError() == nil {
 		t.Fatal("a failed sink must be reported")
 	}
-	if failing.ProjectionError() != nil || failing.Err() != nil {
-		t.Fatalf("a sink failure must not stop the run or the projection: %v %v",
-			failing.ProjectionError(), failing.Err())
+	if failing.Err() != nil {
+		t.Fatalf("a sink failure must not stop the run: %v", failing.Err())
 	}
 }

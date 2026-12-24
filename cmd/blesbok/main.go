@@ -81,9 +81,6 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) > 0 && args[0] == "replay" {
-		return replayRun(args[1:])
-	}
 	flags := flag.NewFlagSet("blesbok", flag.ContinueOnError)
 	configPath := flags.String("config", "agents.json", "policy configuration path")
 	listen := flags.String("listen", "127.0.0.1:0", "loopback listen address")
@@ -132,6 +129,9 @@ func run(args []string) error {
 	traceDir := flags.String("trace-dir", "", "trace directory (default MODELROUTER_TRACE_DIR, else durable state root/traces/<pid>)")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
 
 	cfg, err := modelrouter.LoadFile(*configPath)
@@ -775,19 +775,4 @@ func randomToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buffer), nil
-}
-
-func replayRun(args []string) error {
-	flags := flag.NewFlagSet("replay", flag.ContinueOnError)
-	dir := flags.String("run-dir", "", "raw router/run directory")
-	mount := flags.String("sassaby-root", "", "Sassaby mount")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if *dir == "" || *mount == "" {
-		return errors.New("replay requires -run-dir and -sassaby-root")
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return runstore.ReplayContext(ctx, *dir, runstore.SassabyReplayDestination(*mount))
 }

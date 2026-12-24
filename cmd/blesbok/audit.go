@@ -137,9 +137,9 @@ func openAudit(options serveOptions, token string) (*runAudit, error) {
 		return nil, fmt.Errorf("instruction role %q is not configured in agents.json", declared.Role)
 	}
 	// The raw journal is authoritative: no per-run Sassaby projection is opened.
-	// A journal-only store still admits typed lifecycle records, and replay can
-	// derive any legacy view explicitly.
-	store, err := runstore.New(root, declared.Role, filter.clean, nil)
+	// A journal-only store still admits typed lifecycle records; the raw journal
+	// is the sole evidence authority.
+	store, err := runstore.New(root, declared.Role, filter.clean)
 	if err != nil {
 		return nil, err
 	}

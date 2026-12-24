@@ -37,7 +37,7 @@ func TestAuditedStreamReadWaitExcludesLocalPersistence(t *testing.T) {
 					once.Do(func() { delays.Add(1); close(captureStarted); time.Sleep(200 * time.Millisecond) })
 				}
 				return filter.clean(b)
-			}, nil)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

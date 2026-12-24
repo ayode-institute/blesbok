@@ -42,7 +42,7 @@ func (s *diagnosticLifecycleSink) RecordLifecycle(r records.Record) error {
 
 func diagnosticStore(t *testing.T) *runstore.Store {
 	t.Helper()
-	store, err := runstore.New(t.TempDir(), "orchestrator", func(b []byte) ([]byte, error) { return b, nil }, func(string, []byte) error { return nil })
+	store, err := runstore.New(t.TempDir(), "orchestrator", func(b []byte) ([]byte, error) { return b, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -33,7 +33,7 @@ func testAudit(t *testing.T) *runAudit {
 	t.Helper()
 	f := &secretFilter{}
 	f.add("very-secret-test-token")
-	s, e := runstore.New(t.TempDir(), "atlas", f.clean, nil)
+	s, e := runstore.New(t.TempDir(), "atlas", f.clean)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -298,9 +298,6 @@ func TestDurableRunLifecycle(t *testing.T) {
 	}
 	if strings.Contains(evidence, testToken) {
 		t.Fatal("token leaked")
-	}
-	if e = runstore.ReplayToUnverifiedSink(run, func(string, []byte) error { return nil }); e != nil {
-		t.Fatalf("run lock remained active: %v", e)
 	}
 }
 
