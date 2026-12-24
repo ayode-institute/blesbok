@@ -53,6 +53,10 @@ const (
 	// agentLogTick is the liveness cadence. It is a CEILING: a state change emits
 	// immediately, so a watchdog reading ._last never needs to wait for a tick.
 	agentLogTick = 10 * time.Second
+	// agentLogRenew is the Kudu claim-heartbeat cadence. It is independent of
+	// the liveness tick so claim renewals do not contend on the agent-log state
+	// document every 10 s.
+	agentLogRenew = 30 * time.Second
 	// agentLogDefaultIdleTimeout is the per-step silence after which the instance
 	// is `idle` and its verdict `stalled`. It is a flag, and it has a default only
 	// because a launch that omits it must still produce a verdict.
@@ -1363,23 +1367,33 @@ func (l *agentLog) SetProgressSource(source func() uint64) {
 	l.mu.Unlock()
 }
 
-// run drives the two cadences until Stop closes the writer.
+// run drives the window, liveness and claim-renewal cadences until Stop closes
+// the writer.
 func (l *agentLog) run() {
+	l.runCadences(agentLogWindow, agentLogTick, agentLogRenew)
+}
+
+// runCadences is run with explicit durations so tests can prove the liveness
+// tick and the Kudu renewal heartbeat are independent.
+func (l *agentLog) runCadences(windowEvery, tickEvery, renewEvery time.Duration) {
 	l.mu.Lock()
 	l.started = true
 	l.mu.Unlock()
 	defer close(l.done)
-	window := time.NewTicker(agentLogWindow)
+	window := time.NewTicker(windowEvery)
 	defer window.Stop()
-	tick := time.NewTicker(agentLogTick)
+	tick := time.NewTicker(tickEvery)
 	defer tick.Stop()
+	renew := time.NewTicker(renewEvery)
+	defer renew.Stop()
 	for {
 		select {
 		case <-window.C:
 			l.flush()
 		case <-tick.C:
-			l.renewClaim()
 			_ = l.Sample()
+		case <-renew.C:
+			l.renewClaim()
 		case <-l.sample:
 			_ = l.Sample()
 		case <-l.stop:
@@ -1403,7 +1417,7 @@ var errAgentLogClaimLost = errors.New("agent-log: the lock was broken; refusing 
 // <sassaby-root>/agentlog-fleet. It is deliberately separate from the route's
 // <sassaby-root>/fleet store: a lock row is not a lease row, and every fleet
 // consumer must otherwise understand the new schema and share a document with
-// this writer's 10 s heartbeat. The agent log's only reader is Blesbok.
+// this writer's 30 s heartbeat. The agent log's only reader is Blesbok.
 func openClaimClient(root string) (claimClient, error) {
 	fleet := filepath.Join(root, "agentlog-fleet")
 	if err := os.MkdirAll(fleet, 0700); err != nil {
@@ -1580,8 +1594,8 @@ func (l *agentLog) verifyClaim() error {
 	return nil
 }
 
-// renewClaim is the lock heartbeat. It runs on the liveness cadence even when no
-// liveness row is emitted.
+// renewClaim is the lock heartbeat. It runs on the independent 30 s renewal
+// cadence even when no liveness row is emitted.
 func (l *agentLog) renewClaim() {
 	l.mu.Lock()
 	id, token, lost := l.claimID, l.claimToken, l.claimLost
