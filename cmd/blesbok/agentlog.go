@@ -515,8 +515,15 @@ func (l *agentLog) ready() error {
 // legacy Sassaby append.
 func (l *agentLog) emit(collection string, row any) error {
 	// Admission comes first: a broken lock refuses every later write, including
-	// the journal row below. This is the check that makes the lock real.
-	if err := l.verifyClaim(); err != nil {
+	// the journal row below. This is the check that makes the lock real. The
+	// storage-v2 liveness snapshot is local state on the 10 s cadence, so it
+	// uses the cached claim state rather than a registry Verify that can block
+	// its publication; a lost claim still refuses it.
+	admission := l.verifyClaim
+	if collection == "liveness" && l.options.stateDir != "" {
+		admission = l.localClaimAdmission
+	}
+	if err := admission(); err != nil {
 		l.recordFailure()
 		return err
 	}
@@ -1555,6 +1562,20 @@ func claimGone(err error) bool {
 	return errors.Is(err, kudu.ErrLeaseNotFound) ||
 		errors.Is(err, kudu.ErrLeaseExpired) ||
 		errors.Is(err, kudu.ErrTokenMismatch)
+}
+
+// localClaimAdmission is the cached admission check for the local storage-v2
+// liveness snapshot. It refuses after the renewal heartbeat or another write
+// has recorded a lost claim, without making registry I/O part of the liveness
+// publication path.
+func (l *agentLog) localClaimAdmission() error {
+	l.mu.Lock()
+	lost := l.claimLost
+	l.mu.Unlock()
+	if lost {
+		return errAgentLogClaimLost
+	}
+	return nil
 }
 
 // verifyClaim is the writer's admission check. It runs before every write; a
