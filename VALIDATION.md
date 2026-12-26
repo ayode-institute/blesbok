@@ -44,6 +44,7 @@ Regressions added here:
 | `TestLivenessSnapshotReplaceIsAtomic` | a concurrent reader never observes a torn snapshot and no temporary file remains |
 | `TestAgentLogStorageBlockWithoutLogDirectory` | the storage block is derived from the leaf and root, with state defaulting to `<issue>/state` |
 | `TestAgentLogStorageV2ClaimReadsLivenessSnapshot` | a v2 claim is refused while live and replaceable after stop |
+| `TestLivenessSnapshotPublishesWithoutClaimVerification` | a blocked Kudu Verify does not delay the local liveness snapshot; a lost claim still refuses it |
 
 Commands and results:
 

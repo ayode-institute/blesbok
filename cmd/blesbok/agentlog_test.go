@@ -855,6 +855,72 @@ func storageV2Fixture(t *testing.T) (agentLogOptions, *runstore.Store) {
 	return options, store
 }
 
+// The storage-v2 liveness snapshot is local state on the 10 s cadence and must
+// not wait for a Kudu Verify against a slow registry. A lost claim still
+// refuses it without touching the registry.
+func TestLivenessSnapshotPublishesWithoutClaimVerification(t *testing.T) {
+	options, store := storageV2Fixture(t)
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unblock := make(chan struct{})
+	defer close(unblock)
+	log.claim = &blockingVerifyClaim{inner: log.claim, block: unblock}
+
+	done := make(chan error, 1)
+	go func() { done <- log.Sample() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Sample: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("liveness snapshot blocked on claim verification")
+	}
+	data, err := os.ReadFile(filepath.Join(options.stateDir, livenessSnapshotName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot runstore.LivenessRow
+	if err = json.Unmarshal(data, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Instance != options.instance || snapshot.Verdict == "" {
+		t.Fatalf("liveness snapshot = %+v", snapshot)
+	}
+
+	log.mu.Lock()
+	log.claimLost = true
+	log.mu.Unlock()
+	if err := log.Sample(); !errors.Is(err, errAgentLogClaimLost) {
+		t.Fatalf("liveness snapshot after a lost claim = %v, want claim lost", err)
+	}
+}
+
+type blockingVerifyClaim struct {
+	inner claimClient
+	block <-chan struct{}
+}
+
+func (c *blockingVerifyClaim) Acquire(ctx context.Context, req kudu.AcquireRequest) (kudu.Grant, error) {
+	return c.inner.Acquire(ctx, req)
+}
+func (c *blockingVerifyClaim) Renew(ctx context.Context, req kudu.RenewRequest) (kudu.RenewResult, error) {
+	return c.inner.Renew(ctx, req)
+}
+func (c *blockingVerifyClaim) Verify(ctx context.Context, req kudu.VerifyRequest) (kudu.VerifyResult, error) {
+	select {
+	case <-c.block:
+	case <-ctx.Done():
+		return kudu.VerifyResult{}, ctx.Err()
+	}
+	return c.inner.Verify(ctx, req)
+}
+func (c *blockingVerifyClaim) Release(ctx context.Context, req kudu.ReleaseRequest) (kudu.ReleaseResult, error) {
+	return c.inner.Release(ctx, req)
+}
+
 // Storage v2: @session stays in the leaf, while provider and summary rows go to
 // append-only telemetry JSONL and liveness replaces one state/liveness.json
 // object atomically. Nothing else may appear in the leaf, and no projection may
