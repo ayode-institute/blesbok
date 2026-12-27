@@ -291,6 +291,10 @@ type agentLog struct {
 	// progressSource reads the gateway scope's own content sequence: the row
 	// reports what the registry measured instead of recomputing it.
 	progressSource func() uint64
+	// activeSource reads the gateway progress registry's in-flight request
+	// count. A pause control request is immediate, but the model request it
+	// interrupts may still be active; status exposes that distinction.
+	activeSource func() int
 	// admit is the gateway's frame-identity gate. The agent log asks it rather
 	// than keeping a second gate, so "new work" means one thing in both places.
 	admit func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool
@@ -1191,8 +1195,9 @@ func (l *agentLog) Resume() {
 // state alone.
 type agentStatus struct {
 	runstore.LivenessRow
-	Alive  bool `json:"alive"`
-	Paused bool `json:"paused"`
+	Alive          bool `json:"alive"`
+	Paused         bool `json:"paused"`
+	ActiveRequests int  `json:"activeRequests"`
 }
 
 // Status returns the current liveness snapshot without publishing a row. It is
@@ -1213,6 +1218,10 @@ func (l *agentLog) Status() agentStatus {
 	var sequence uint64
 	if l.progressSource != nil {
 		sequence = l.progressSource()
+	}
+	activeRequests := 0
+	if l.activeSource != nil {
+		activeRequests = l.activeSource()
 	}
 	snapshot := runstore.SinceStart{
 		ReasoningChars: l.chars.Reasoning, ContentChars: l.chars.Content,
@@ -1249,7 +1258,7 @@ func (l *agentLog) Status() agentStatus {
 			IdleMs:         idle.Milliseconds(),
 			LogFailures:    l.failures.Load(),
 		},
-		Alive: alive, Paused: paused,
+		Alive: alive, Paused: paused, ActiveRequests: activeRequests,
 	}
 }
 
@@ -1494,6 +1503,15 @@ func (l *agentLog) SetFrameGate(admit func(modelrouter.FrameIdentity, modelroute
 	l.mu.Lock()
 	l.admit = admit
 	l.progressSource = sequence
+	l.mu.Unlock()
+}
+
+// SetActiveRequestSource installs the reader for the gateway's in-flight model
+// request count. Status reports it beside paused so a caller can tell a pause
+// still waiting on a running model request from an effective pause.
+func (l *agentLog) SetActiveRequestSource(source func() int) {
+	l.mu.Lock()
+	l.activeSource = source
 	l.mu.Unlock()
 }
 

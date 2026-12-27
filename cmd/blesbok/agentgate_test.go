@@ -283,6 +283,8 @@ func TestAgentLogLaunchRequiresACanonicalIssueRef(t *testing.T) {
 // state immediately.
 func TestAgentPauseResumeControlRoutes(t *testing.T) {
 	log := deferredAgentFixture(t)
+	activeRequests := 0
+	log.SetActiveRequestSource(func() int { return activeRequests })
 	_, identity := childIdentity(t)
 	closed := log.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -329,15 +331,17 @@ func TestAgentPauseResumeControlRoutes(t *testing.T) {
 		}
 		return body
 	}
-	if body := status(); body["state"] == "paused" || body["verdict"] != "working" || body["paused"] != false || body["alive"] != true {
+	if body := status(); body["state"] == "paused" || body["verdict"] != "working" || body["paused"] != false || body["alive"] != true || body["activeRequests"] != float64(0) {
 		t.Fatalf("pre-pause status = %v", body)
 	}
 	if w := request(gate, "POST", agentPausePath, log.options.controlToken); w.Code != http.StatusNoContent {
 		t.Fatalf("pause answered %d: %s", w.Code, w.Body.String())
 	}
-	if body := status(); body["state"] != "paused" || body["verdict"] != "paused" || body["paused"] != true || body["alive"] != true {
+	activeRequests = 1
+	if body := status(); body["state"] != "paused" || body["verdict"] != "paused" || body["paused"] != true || body["alive"] != true || body["activeRequests"] != float64(1) {
 		t.Fatalf("paused status = %v", body)
 	}
+	activeRequests = 0
 	if w := request(gate, "POST", agentPausePath, log.options.controlToken); w.Code != http.StatusNoContent {
 		t.Fatalf("repeated pause answered %d", w.Code)
 	}

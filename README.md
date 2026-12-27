@@ -714,8 +714,11 @@ process is still `dead`. A deferred launch continues to refuse these routes with
 liveness snapshot as JSON without publishing a row or advancing the observer's
 clock. It carries the row fields (`state`, `verdict`, `idleMs`,
 `lastProgressAt`, `progressSeq`, `sinceStart`, observed `sessionId`/`model`) plus
-`alive` and `paused`, so a launcher or supervisor can report current status from
-the gateway that owns the liveness decision.
+`alive`, `paused` and `activeRequests`, so a launcher or supervisor can report
+current status from the gateway that owns the liveness decision. `activeRequests`
+is the gateway's progress-registry count of in-flight `/v1/chat/completions`
+requests: while `paused` is true, a non-zero count means the pause is still
+pending on a running model request; zero means the model side is quiescent.
 
 Storage v2 keeps **`@session` and `@summary` in Sassaby** and moves the liveness
 and provider telemetry streams to the issue tree. Pass all three flags:
