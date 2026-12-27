@@ -1185,6 +1185,74 @@ func (l *agentLog) Resume() {
 	l.mu.Unlock()
 }
 
+// agentStatus is the control-route view of one live agent. It carries the same
+// liveness fields the published row carries, plus the controller's explicit
+// paused and process-alive answers so a reader never has to infer either from
+// state alone.
+type agentStatus struct {
+	runstore.LivenessRow
+	Alive  bool `json:"alive"`
+	Paused bool `json:"paused"`
+}
+
+// Status returns the current liveness snapshot without publishing a row. It is
+// read-only: a status request must not count as a publication tick or mutate
+// the observer's idle accounting.
+func (l *agentLog) Status() agentStatus {
+	now := l.now()
+	alive := l.processAlive()
+	l.mu.Lock()
+	idle := l.idleLocked(now)
+	state := l.state
+	if !alive {
+		state = "idle"
+	} else if l.paused && state != "stopping" {
+		state = "paused"
+	}
+	verdict := verdictFor(alive, state, idle, l.options.idleTimeout)
+	var sequence uint64
+	if l.progressSource != nil {
+		sequence = l.progressSource()
+	}
+	snapshot := runstore.SinceStart{
+		ReasoningChars: l.chars.Reasoning, ContentChars: l.chars.Content,
+		ToolArgChars: l.chars.ToolArgs, Frames: l.frames,
+		EndedToolCalls: l.endedToolCalls, Turns: l.turns,
+	}
+	pid := l.pid
+	lastGrowth := l.lastGrowth
+	sessionID := l.sessionID
+	paused := l.paused && alive && l.state != "stopping"
+	var model *runstore.ModelRef
+	if l.model != nil {
+		value := *l.model
+		model = &value
+	}
+	var message *runstore.MessageSnapshot
+	if l.message != nil {
+		value := *l.message
+		message = &value
+	}
+	l.mu.Unlock()
+	return agentStatus{
+		LivenessRow: runstore.LivenessRow{
+			RowHeader:      l.header(now),
+			PID:            pid,
+			SessionID:      sessionID,
+			State:          state,
+			Verdict:        verdict,
+			ProgressSeq:    sequence,
+			LastProgressAt: lastGrowth.UTC().Format(time.RFC3339Nano),
+			SinceStart:     snapshot,
+			Message:        message,
+			Model:          model,
+			IdleMs:         idle.Milliseconds(),
+			LogFailures:    l.failures.Load(),
+		},
+		Alive: alive, Paused: paused,
+	}
+}
+
 // verdictNow reads the verdict for the current instant.
 func (l *agentLog) verdictNow(now time.Time) string {
 	alive := l.processAlive()

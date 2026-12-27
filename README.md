@@ -691,23 +691,31 @@ replacing it or being refused by it. Every liveness row and snapshot names its
 instance, agent and step, and a reader selects its own instance rather than
 whatever row the shared destination wrote last.
 
-The launcher can pause and resume an agent's liveness without changing its
-process identity:
+The launcher can pause, resume and inspect an agent's liveness without changing
+its process identity:
 
 ```text
 POST /v1/agent/pause
 POST /v1/agent/resume
+GET  /v1/agent/status
 Authorization: Bearer <agent control token>
 ```
 
-Both routes require `-agent-token-env` and the control credential (never the
-gateway bearer token OpenCode holds), accept no change when repeated, and answer
-`204 No Content`. While paused, an alive agent publishes state and verdict
-`paused` indefinitely, regardless of `-agent-idle-timeout`; the idle clock is
-frozen at its pre-pause value and the paused interval is excluded when the agent
-resumes, so an unlimited pause never turns into `stalled`. A vanished process is
-still `dead`. A deferred launch continues to refuse these routes with `503` until
-its agent identity is declared.
+The pause/resume routes require `-agent-token-env` and the control credential
+(never the gateway bearer token OpenCode holds), accept no change when repeated,
+and answer `204 No Content`. While paused, an alive agent publishes state and
+verdict `paused` indefinitely, regardless of `-agent-idle-timeout`; the idle
+clock is frozen at its pre-pause value and the paused interval is excluded when
+the agent resumes, so an unlimited pause never turns into `stalled`. A vanished
+process is still `dead`. A deferred launch continues to refuse these routes with
+`503` until its agent identity is declared.
+
+`GET /v1/agent/status` uses the same control credential and returns the current
+liveness snapshot as JSON without publishing a row or advancing the observer's
+clock. It carries the row fields (`state`, `verdict`, `idleMs`,
+`lastProgressAt`, `progressSeq`, `sinceStart`, observed `sessionId`/`model`) plus
+`alive` and `paused`, so a launcher or supervisor can report current status from
+the gateway that owns the liveness decision.
 
 Storage v2 keeps **`@session` and `@summary` in Sassaby** and moves the liveness
 and provider telemetry streams to the issue tree. Pass all three flags:
