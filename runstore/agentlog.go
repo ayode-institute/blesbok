@@ -833,8 +833,8 @@ func RowCoverNames() []string { return append([]string(nil), AgentLogCollections
 // The declared state and verdict sets. They are closed on purpose: a verdict
 // outside this set is a typo no watchdog would ever read.
 var (
-	livenessStates   = []string{"starting", "thinking", "tool_input", "tool_run", "idle", "stopping"}
-	livenessVerdicts = []string{"working", "stalled", "dead"}
+	livenessStates   = []string{"starting", "thinking", "tool_input", "tool_run", "idle", "paused", "stopping"}
+	livenessVerdicts = []string{"working", "paused", "stalled", "dead"}
 )
 
 // Validate refuses a row that contradicts the schema it claims to be.

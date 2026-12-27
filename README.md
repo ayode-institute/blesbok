@@ -691,6 +691,24 @@ replacing it or being refused by it. Every liveness row and snapshot names its
 instance, agent and step, and a reader selects its own instance rather than
 whatever row the shared destination wrote last.
 
+The launcher can pause and resume an agent's liveness without changing its
+process identity:
+
+```text
+POST /v1/agent/pause
+POST /v1/agent/resume
+Authorization: Bearer <agent control token>
+```
+
+Both routes require `-agent-token-env` and the control credential (never the
+gateway bearer token OpenCode holds), accept no change when repeated, and answer
+`204 No Content`. While paused, an alive agent publishes state and verdict
+`paused` indefinitely, regardless of `-agent-idle-timeout`; the idle clock is
+frozen at its pre-pause value and the paused interval is excluded when the agent
+resumes, so an unlimited pause never turns into `stalled`. A vanished process is
+still `dead`. A deferred launch continues to refuse these routes with `503` until
+its agent identity is declared.
+
 Storage v2 keeps **`@session` and `@summary` in Sassaby** and moves the liveness
 and provider telemetry streams to the issue tree. Pass all three flags:
 
@@ -757,8 +775,9 @@ writing run, not a second copy of the instance. Leaf and telemetry rows add
 as committed. `liveness.json` carries the shared row header but no `srcSeq` or
 `srcDigest`; its journal row is the source of truth.
 
-Liveness states are `starting`, `thinking`, `tool_input`, `tool_run`, `idle`
-and `stopping`; verdicts are `working`, `stalled` and `dead`. `sessionId` and
+Liveness states are `starting`, `thinking`, `tool_input`, `tool_run`, `idle`,
+`paused` and `stopping`; verdicts are `working`, `paused`, `stalled` and `dead`.
+`sessionId` and
 `model` are observed: the gateway records the session id from the caller's
 session header and the resolved route from the first provider attempt, and omits
 each until it has seen it. `message` measures the `messages` array the provider
@@ -769,7 +788,8 @@ published immediately and a tick publishes at least every 10 s, so a watchdog
 never waits a cadence to see the agent start working. `endedToolCalls` stays
 ABSENT until a tool-lifecycle feed exists: its absence is stated, never
 zero-filled, and the verdict never depends on it. The idle timeout is
-`-agent-idle-timeout` (default 90 m).
+`-agent-idle-timeout` (default 90 m); it does not apply while the launcher has
+paused the agent through `/v1/agent/pause`.
 
 The agent log's claim is a **Kudu lock** in its own store at
 `<root>/agentlog-fleet`, on the resource

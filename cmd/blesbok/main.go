@@ -114,7 +114,7 @@ func run(args []string) error {
 	agentStep := flags.String("agent-step", "", "route step this agent is executing (agent-log mode)")
 	agentRole := flags.String("agent-role", "", "agent role this instance runs (agent-log mode)")
 	agentObserver := flags.Bool("agent-observer", false, "this instance is an observer and claims a slot scoped to its instance (agent-log mode)")
-	agentTokenEnv := flags.String("agent-token-env", "", "environment variable holding the bearer token that may declare a deferred agent identity (agent-log mode)")
+	agentTokenEnv := flags.String("agent-token-env", "", "environment variable holding the bearer token that may declare a deferred agent identity and pause/resume the agent liveness (agent-log mode)")
 	agentIdle := flags.Duration("agent-idle-timeout", agentLogDefaultIdleTimeout, "silence after which the instance is idle and its verdict stalled (agent-log mode)")
 	instructions := flags.String("instructions", "", "required instruction-bundle manifest (serve mode)")
 	stateRoot := flags.String("state-root", "", "persistent root containing raw and sassaby trees")
@@ -581,8 +581,9 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 		handler = audit.handler(handler)
 	}
 	// The gate is outermost, so an undeclared agent cannot reach the audit
-	// handler, the router, the health check or any future route either.
-	if agent != nil && agent.Deferred() {
+	// handler, the router, the health check or any future route either. It also
+	// serves the launcher's pause/resume control for immediate-pid launches.
+	if agent != nil {
 		handler = agent.gate(handler)
 	}
 	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second}

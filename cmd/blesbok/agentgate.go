@@ -30,6 +30,10 @@ import (
 const (
 	// agentDeclarationPath is the only route the closed gateway answers.
 	agentDeclarationPath = "/v1/agent"
+	// agentPausePath and agentResumePath are launcher-authenticated control
+	// routes for deliberate, unlimited-length pauses of the agent's liveness.
+	agentPausePath  = "/v1/agent/pause"
+	agentResumePath = "/v1/agent/resume"
 	// maxAgentDeclarationBytes bounds the declaration envelope.
 	maxAgentDeclarationBytes = 4 << 10
 )
@@ -59,8 +63,48 @@ func (l *agentLog) gate(next http.Handler) http.Handler {
 			http.Error(w, "agent identity not declared", http.StatusServiceUnavailable)
 			return
 		}
+		switch r.URL.Path {
+		case agentPausePath, agentResumePath:
+			l.controlHTTP(w, r)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// controlHTTP accepts the launcher's pause/resume control for the liveness
+// observer. It uses the same control credential as the agent declaration, never
+// the gateway bearer token OpenCode holds: the agent itself must not be able to
+// declare itself paused.
+func (l *agentLog) controlHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	if len(l.options.controlToken) == 0 {
+		http.Error(w, "agent control unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	presented := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(presented), []byte(l.options.controlToken)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxAgentDeclarationBytes+1))
+		if err != nil || len(body) > maxAgentDeclarationBytes {
+			http.Error(w, "invalid agent control request", http.StatusBadRequest)
+			return
+		}
+	}
+	switch r.URL.Path {
+	case agentPausePath:
+		l.Pause()
+	case agentResumePath:
+		l.Resume()
+	}
+	_ = l.Sample()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // declareHTTP accepts one agent identity from the launcher. The control token is
