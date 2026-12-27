@@ -311,8 +311,32 @@ func TestAgentPauseResumeControlRoutes(t *testing.T) {
 	if w := request(gate, "GET", agentPausePath, log.options.controlToken); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET pause answered %d, want 405", w.Code)
 	}
+	if w := request(gate, "GET", agentStatusPath, "wrong-token"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("status with a bad token answered %d, want 401", w.Code)
+	}
+	if w := request(gate, "POST", agentStatusPath, log.options.controlToken); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status answered %d, want 405", w.Code)
+	}
+	status := func() map[string]any {
+		t.Helper()
+		w := request(gate, "GET", agentStatusPath, log.options.controlToken)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status answered %d: %s", w.Code, w.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("status body: %v (%s)", err, w.Body.String())
+		}
+		return body
+	}
+	if body := status(); body["state"] == "paused" || body["verdict"] != "working" || body["paused"] != false || body["alive"] != true {
+		t.Fatalf("pre-pause status = %v", body)
+	}
 	if w := request(gate, "POST", agentPausePath, log.options.controlToken); w.Code != http.StatusNoContent {
 		t.Fatalf("pause answered %d: %s", w.Code, w.Body.String())
+	}
+	if body := status(); body["state"] != "paused" || body["verdict"] != "paused" || body["paused"] != true || body["alive"] != true {
+		t.Fatalf("paused status = %v", body)
 	}
 	if w := request(gate, "POST", agentPausePath, log.options.controlToken); w.Code != http.StatusNoContent {
 		t.Fatalf("repeated pause answered %d", w.Code)
@@ -330,6 +354,9 @@ func TestAgentPauseResumeControlRoutes(t *testing.T) {
 	}
 	if w := request(gate, "POST", agentResumePath, log.options.controlToken); w.Code != http.StatusNoContent {
 		t.Fatalf("repeated resume answered %d", w.Code)
+	}
+	if body := status(); body["state"] == "paused" || body["verdict"] == "paused" || body["paused"] != false || body["alive"] != true {
+		t.Fatalf("resumed status = %v", body)
 	}
 	rows = leafRows(t, log.leaf, "liveness")
 	last = rows[len(rows)-1]

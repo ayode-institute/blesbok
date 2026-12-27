@@ -34,6 +34,10 @@ const (
 	// routes for deliberate, unlimited-length pauses of the agent's liveness.
 	agentPausePath  = "/v1/agent/pause"
 	agentResumePath = "/v1/agent/resume"
+	// agentStatusPath is the launcher-authenticated read of the live liveness
+	// state. It is separate from the gateway bearer token for the same reason:
+	// the control credential belongs to the launcher, not the agent.
+	agentStatusPath = "/v1/agent/status"
 	// maxAgentDeclarationBytes bounds the declaration envelope.
 	maxAgentDeclarationBytes = 4 << 10
 )
@@ -64,7 +68,7 @@ func (l *agentLog) gate(next http.Handler) http.Handler {
 			return
 		}
 		switch r.URL.Path {
-		case agentPausePath, agentResumePath:
+		case agentPausePath, agentResumePath, agentStatusPath:
 			l.controlHTTP(w, r)
 			return
 		}
@@ -72,15 +76,11 @@ func (l *agentLog) gate(next http.Handler) http.Handler {
 	})
 }
 
-// controlHTTP accepts the launcher's pause/resume control for the liveness
-// observer. It uses the same control credential as the agent declaration, never
-// the gateway bearer token OpenCode holds: the agent itself must not be able to
-// declare itself paused.
+// controlHTTP accepts the launcher's pause/resume control and status read for
+// the liveness observer. It uses the same control credential as the agent
+// declaration, never the gateway bearer token OpenCode holds: the agent itself
+// must not be able to declare itself paused or read the launcher control.
 func (l *agentLog) controlHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
-		return
-	}
 	if len(l.options.controlToken) == 0 {
 		http.Error(w, "agent control unavailable", http.StatusServiceUnavailable)
 		return
@@ -88,6 +88,19 @@ func (l *agentLog) controlHTTP(w http.ResponseWriter, r *http.Request) {
 	presented := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if subtle.ConstantTimeCompare([]byte(presented), []byte(l.options.controlToken)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.URL.Path == agentStatusPath {
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET required", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(l.Status())
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
 	if r.Body != nil {
@@ -102,6 +115,9 @@ func (l *agentLog) controlHTTP(w http.ResponseWriter, r *http.Request) {
 		l.Pause()
 	case agentResumePath:
 		l.Resume()
+	default:
+		http.Error(w, "not found", http.StatusNotFound)
+		return
 	}
 	_ = l.Sample()
 	w.WriteHeader(http.StatusNoContent)
