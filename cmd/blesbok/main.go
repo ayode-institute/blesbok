@@ -508,6 +508,7 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 		}
 		defer server.CloseAgentLogScope()
 		agent.SetFrameGate(server.AdmitFrame, func() uint64 { return server.AgentLogSnapshot().Sequence })
+		agent.SetActiveRequestSource(func() int { return server.AgentLogSnapshot().Active })
 		go agent.run()
 	}
 	server.SetTrace(recorder)
