@@ -807,10 +807,10 @@ type SummaryRow struct {
 	ToolCalls     *int  `json:"toolCalls,omitempty"`
 	LongestTurnMs int64 `json:"longestTurnMs"`
 	LongestGapMs  int64 `json:"longestGapMs"`
-	// TokenUsage is the completion's cumulative token totals. The member is NOT
-	// named "tokens": the registry's secret redactor replaces any field whose
-	// key ends in "tokens", which would erase the measurement before it reached
-	// a reader.
+	// TokenUsage is the completion's cumulative token totals. The field name is
+	// the closed shape the redactor preserves as numeric usage counts; renaming it
+	// back to a bare "tokens" key would be redacted as a credential before a
+	// reader saw the measurement.
 	TokenUsage *TokenTotals `json:"tokenUsage,omitempty"`
 	// CostUSD is the sum of the provider-reported charges for this instance, as
 	// canonical non-negative decimal text. Absent means no attempt reported one.

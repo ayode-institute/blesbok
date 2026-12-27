@@ -952,7 +952,12 @@ func RecordHeaders(header http.Header) (map[string]string, int) {
 // numeric credential is still a credential, so the cost is diagnostic detail in a
 // payload capture — never a disclosure. Masking it here keeps the two scanners
 // agreeing about what a credential-shaped key means instead of leaving this one
-// blind to every non-string value.
+// blind to every non-string value. The one exception is the agent-log summary's
+// exact `tokenUsage` field when its value is the closed object of non-negative
+// integer counts (`prompt`, `cached`, `completion`, `reasoning`): those numbers
+// are measurements, not credentials, and redacting them lost every completion's
+// usage data. Any other shape under that key, including a string, an array, an
+// unknown member or a non-integer, is still masked.
 // The scan is linear and single-pass over the whole input, and the SEARCH KEY is a
 // quote BYTE rather than a position measured from every quote. A token
 // ends at an UNESCAPED quote, and it can start only at the quote byte IMMEDIATELY
@@ -1031,6 +1036,11 @@ func redactCompoundCredentialValues(s string) (string, int) {
 			}
 			valueEnd := compoundCredentialValueEnd(s, valueStart)
 			if valueEnd <= valueStart {
+				continue
+			}
+			if s[start:tokenEnd] == `"tokenUsage"` && isTokenUsageCounts(s[valueStart:valueEnd]) {
+				i = valueEnd - 1
+				prevQuote = -1
 				continue
 			}
 			b.WriteString(s[last:valueStart])
@@ -1191,6 +1201,28 @@ func hasNonStructuralContent(rest string) bool {
 		}
 	}
 	return false
+}
+
+// isTokenUsageCounts reports whether raw is the closed numeric shape the
+// agent-log summary publishes under tokenUsage. Only the four cumulative count
+// members with non-negative integer values qualify; anything else stays on the
+// credential-redaction path.
+func isTokenUsageCounts(raw string) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil || len(fields) == 0 {
+		return false
+	}
+	allowed := map[string]bool{"prompt": true, "cached": true, "completion": true, "reasoning": true}
+	for key, value := range fields {
+		if !allowed[key] {
+			return false
+		}
+		var count *int64
+		if err := json.Unmarshal(value, &count); err != nil || count == nil || *count < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // redactPayload returns the bytes to persist and the number of redactions
