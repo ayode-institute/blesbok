@@ -1373,3 +1373,112 @@ func TestRenewalCadenceIsSeparateFromLivenessTick(t *testing.T) {
 		t.Fatalf("renewal tick emitted %d liveness row(s) before stop", beforeStop)
 	}
 }
+
+// A deliberate pause suppresses the idle timeout for an unlimited interval and
+// resume excludes the paused duration so long pauses never become stalled.
+func TestAgentLogPauseSuppressesIdleIndefinitelyAndResumeExcludesPause(t *testing.T) {
+	log, _ := openFixture(t)
+	clock := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	log.now = func() time.Time { return clock }
+	log.startedAt = clock
+	log.lastGrowth = clock
+	log.procRoot = t.TempDir()
+	alive := filepath.Join(log.procRoot, "4242")
+	if err := os.Mkdir(alive, 0700); err != nil {
+		t.Fatal(err)
+	}
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 1}, modelrouter.DeltaCounts{Content: 4})
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(time.Minute)
+	log.Pause()
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row := leafRows(t, log.leaf, "liveness")
+	paused := row[len(row)-1]
+	if got := rowString(t, paused, "state"); got != "paused" || rowString(t, paused, "verdict") != "paused" {
+		t.Fatalf("paused row = %s/%s, want paused/paused", got, rowString(t, paused, "verdict"))
+	}
+	pausedIdle := rowInt(t, paused, "idleMs")
+	if pausedIdle != 60000 {
+		t.Fatalf("paused idleMs = %d, want 60000", pausedIdle)
+	}
+	// A pause lasts arbitrarily long and stays paused rather than timing out.
+	for _, advance := range []time.Duration{24 * time.Hour, 48 * time.Hour, 72 * time.Hour} {
+		clock = clock.Add(advance)
+		if got := log.verdictNow(clock); got != "paused" {
+			t.Fatalf("verdictNow after %s pause = %q, want paused", advance, got)
+		}
+		if err := log.Sample(); err != nil {
+			t.Fatal(err)
+		}
+		row = leafRows(t, log.leaf, "liveness")
+		last := row[len(row)-1]
+		if rowString(t, last, "state") != "paused" || rowString(t, last, "verdict") != "paused" {
+			t.Fatalf("long-paused row = %s/%s", rowString(t, last, "state"), rowString(t, last, "verdict"))
+		}
+		if got := rowInt(t, last, "idleMs"); got != pausedIdle {
+			t.Fatalf("long-paused idleMs = %d, want frozen %d", got, pausedIdle)
+		}
+	}
+	log.Resume()
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row = leafRows(t, log.leaf, "liveness")
+	resumed := row[len(row)-1]
+	if got := rowString(t, resumed, "state"); got != "thinking" {
+		t.Fatalf("resumed state = %q, want the pre-pause thinking state", got)
+	}
+	if got := rowString(t, resumed, "verdict"); got != "working" {
+		t.Fatalf("resumed verdict = %q, want working", got)
+	}
+	if got := rowInt(t, resumed, "idleMs"); got != pausedIdle {
+		t.Fatalf("resumed idleMs = %d, want %d with the pause excluded", got, pausedIdle)
+	}
+	clock = clock.Add(10 * time.Minute)
+	if got := log.verdictNow(clock); got != "working" {
+		t.Fatalf("10m after resume verdict = %q, want working", got)
+	}
+	clock = clock.Add(10 * time.Minute)
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row = leafRows(t, log.leaf, "liveness")
+	last := row[len(row)-1]
+	if rowString(t, last, "state") != "idle" || rowString(t, last, "verdict") != "stalled" {
+		t.Fatalf("post-pause timeout row = %s/%s, want idle/stalled", rowString(t, last, "state"), rowString(t, last, "verdict"))
+	}
+}
+
+// A paused process that actually disappears is still dead; pause does not hide
+// process liveness.
+func TestAgentLogPausedProcessDeathIsStillDead(t *testing.T) {
+	log, _ := openFixture(t)
+	clock := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	log.now = func() time.Time { return clock }
+	log.startedAt = clock
+	log.lastGrowth = clock
+	log.procRoot = t.TempDir()
+	alive := filepath.Join(log.procRoot, "4242")
+	if err := os.Mkdir(alive, 0700); err != nil {
+		t.Fatal(err)
+	}
+	log.Pause()
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(alive); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row := leafRows(t, log.leaf, "liveness")
+	last := row[len(row)-1]
+	if got := rowString(t, last, "verdict"); got != "dead" {
+		t.Fatalf("dead paused process verdict = %q, want dead", got)
+	}
+}

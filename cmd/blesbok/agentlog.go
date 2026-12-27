@@ -307,6 +307,12 @@ type agentLog struct {
 	// started says the cadence goroutine is running, so Stop knows whether there
 	// is a goroutine to drain before it publishes the stop row.
 	started bool
+	// paused is the launcher's deliberate pause of the agent. While paused the
+	// instance is reported as state/verdict "paused" for as long as the process
+	// is alive, regardless of idle timeout; resume excludes the paused interval
+	// from idle accounting so a long pause cannot immediately turn into stalled.
+	paused   bool
+	pausedAt time.Time
 
 	failures atomic.Int64
 	// endedToolCalls is nil until a tool-lifecycle feed exists. The verdict never
@@ -1119,24 +1125,74 @@ func (l *agentLog) tokenTotalsLocked() *runstore.TokenTotals {
 	return totals
 }
 
-// verdictFor is the ONE liveness rule: process liveness first, then silence.
-// Both the row this file publishes and the summary row written at a turn boundary
-// ask it, so the two cannot disagree about the same instant.
+// verdictFor is the ONE liveness rule: process liveness first, then a
+// controller-requested pause, then silence. Both the row this file publishes and
+// the summary row written at a turn boundary ask it, so the two cannot disagree
+// about the same instant.
 func verdictFor(alive bool, state string, idle, timeout time.Duration) string {
 	switch {
 	case !alive:
 		return "dead"
+	case state == "paused":
+		return "paused"
 	case state == "idle" && idle >= timeout:
 		return "stalled"
 	}
 	return "working"
 }
 
+// idleLocked is the silence duration with any deliberate pause interval
+// excluded. While paused it is frozen at the idle value when the pause began,
+// so an unlimited pause never accumulates toward the idle timeout. The caller
+// holds l.mu.
+func (l *agentLog) idleLocked(now time.Time) time.Duration {
+	if l.paused {
+		if l.lastGrowth.After(l.pausedAt) {
+			return 0
+		}
+		return l.pausedAt.Sub(l.lastGrowth)
+	}
+	return now.Sub(l.lastGrowth)
+}
+
+// Pause marks the agent deliberately paused at now. It is idempotent and does
+// not override stopping.
+func (l *agentLog) Pause() {
+	now := l.now()
+	l.mu.Lock()
+	if !l.paused && l.state != "stopping" {
+		l.paused = true
+		l.pausedAt = now
+	}
+	l.mu.Unlock()
+}
+
+// Resume ends a deliberate pause, shifting the progress baseline by the paused
+// interval so idle time excludes it. It is idempotent.
+func (l *agentLog) Resume() {
+	now := l.now()
+	l.mu.Lock()
+	if l.paused {
+		if pausedFor := now.Sub(l.pausedAt); pausedFor > 0 {
+			l.lastGrowth = l.lastGrowth.Add(pausedFor)
+			if l.lastGrowth.After(now) {
+				l.lastGrowth = now
+			}
+		}
+		l.paused = false
+		l.pausedAt = time.Time{}
+	}
+	l.mu.Unlock()
+}
+
 // verdictNow reads the verdict for the current instant.
 func (l *agentLog) verdictNow(now time.Time) string {
 	alive := l.processAlive()
 	l.mu.Lock()
-	state, idle := l.state, now.Sub(l.lastGrowth)
+	state, idle := l.state, l.idleLocked(now)
+	if l.paused && alive && state != "stopping" {
+		state = "paused"
+	}
 	l.mu.Unlock()
 	return verdictFor(alive, state, idle, l.options.idleTimeout)
 }
@@ -1296,22 +1352,30 @@ func (l *agentLog) Sample() error {
 	now := l.now()
 	alive := l.processAlive()
 	l.mu.Lock()
-	idle := now.Sub(l.lastGrowth)
+	idle := l.idleLocked(now)
 	// The observer's state is PRESERVED: it is the only place that knows whether
 	// the growth was model prose (`thinking`) or tool arguments (`tool_input`).
-	// Sampling overrides it only for the two facts it owns: silence and death.
+	// Sampling overrides it only for the facts it owns: silence and death. A
+	// deliberate pause holds the internal state so resuming continues from it;
+	// the published row reports `paused` while the process is alive.
 	state := l.state
 	if !alive {
 		state = "idle"
 	} else if state != "stopping" {
-		if idle >= l.options.idleTimeout {
+		if l.paused {
+			// Keep the internal pre-pause state; the published state is paused.
+		} else if idle >= l.options.idleTimeout {
 			state = "idle"
 		} else if state == "starting" && l.frames > 0 {
 			state = "thinking"
 		}
 	}
 	l.state = state
-	verdict := verdictFor(alive, state, idle, l.options.idleTimeout)
+	displayState := state
+	if l.paused && alive && state != "stopping" {
+		displayState = "paused"
+	}
+	verdict := verdictFor(alive, displayState, idle, l.options.idleTimeout)
 	var sequence uint64
 	if l.progressSource != nil {
 		sequence = l.progressSource()
@@ -1339,7 +1403,7 @@ func (l *agentLog) Sample() error {
 		RowHeader:      l.header(now),
 		PID:            pid,
 		SessionID:      sessionID,
-		State:          state,
+		State:          displayState,
 		Verdict:        verdict,
 		ProgressSeq:    sequence,
 		LastProgressAt: lastGrowth.UTC().Format(time.RFC3339Nano),

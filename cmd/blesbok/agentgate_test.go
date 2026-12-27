@@ -276,3 +276,70 @@ func TestAgentLogLaunchRequiresACanonicalIssueRef(t *testing.T) {
 		t.Fatalf("a canonical issue ref was refused: %v", err)
 	}
 }
+
+// The launcher's pause/resume control uses the control token, not the gateway
+// bearer token, is POST-only, and is unavailable while the deferred agent is
+// still undeclared. Pause/resume are idempotent and publish the paused liveness
+// state immediately.
+func TestAgentPauseResumeControlRoutes(t *testing.T) {
+	log := deferredAgentFixture(t)
+	_, identity := childIdentity(t)
+	closed := log.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	request := func(handler http.Handler, method, path, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, bytes.NewReader(nil))
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	if w := request(closed, "POST", agentPausePath, log.options.controlToken); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("pause before declaration answered %d, want 503", w.Code)
+	}
+	if err := log.DeclareAgent(identity); err != nil {
+		t.Fatal(err)
+	}
+	gate := log.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	if w := request(gate, "POST", agentPausePath, "wrong-token"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("pause with a bad token answered %d, want 401", w.Code)
+	}
+	if w := request(gate, "GET", agentPausePath, log.options.controlToken); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET pause answered %d, want 405", w.Code)
+	}
+	if w := request(gate, "POST", agentPausePath, log.options.controlToken); w.Code != http.StatusNoContent {
+		t.Fatalf("pause answered %d: %s", w.Code, w.Body.String())
+	}
+	if w := request(gate, "POST", agentPausePath, log.options.controlToken); w.Code != http.StatusNoContent {
+		t.Fatalf("repeated pause answered %d", w.Code)
+	}
+	rows := leafRows(t, log.leaf, "liveness")
+	last := rows[len(rows)-1]
+	if got := rowString(t, last, "state"); got != "paused" {
+		t.Fatalf("paused state = %q, want paused", got)
+	}
+	if got := rowString(t, last, "verdict"); got != "paused" {
+		t.Fatalf("paused verdict = %q, want paused", got)
+	}
+	if w := request(gate, "POST", agentResumePath, log.options.controlToken); w.Code != http.StatusNoContent {
+		t.Fatalf("resume answered %d: %s", w.Code, w.Body.String())
+	}
+	if w := request(gate, "POST", agentResumePath, log.options.controlToken); w.Code != http.StatusNoContent {
+		t.Fatalf("repeated resume answered %d", w.Code)
+	}
+	rows = leafRows(t, log.leaf, "liveness")
+	last = rows[len(rows)-1]
+	if got := rowString(t, last, "state"); got == "paused" {
+		t.Fatalf("resumed state = %q, want the pre-pause state", got)
+	}
+	if got := rowString(t, last, "verdict"); got == "paused" {
+		t.Fatalf("resumed verdict = %q, want working", got)
+	}
+	if w := request(gate, "GET", "/v1/models", ""); w.Code != http.StatusOK {
+		t.Fatalf("open gateway answered %d after control routes", w.Code)
+	}
+}
