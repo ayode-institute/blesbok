@@ -1260,6 +1260,45 @@ func TestSummaryCarriesCostAndCachedUsage(t *testing.T) {
 	}
 }
 
+// The production sanitizer must not redact the summary's numeric token counts as
+// if the tokenUsage key carried a credential.
+func TestSummaryTokenUsageSurvivesProductionSanitizer(t *testing.T) {
+	options, _ := agentLogFixture(t)
+	filter := &secretFilter{}
+	store, err := runstore.New(t.TempDir(), "atlas", filter.clean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Attempt(modelrouter.AttemptRecord{
+		RequestID: "req-summary", Attempt: 1, Provider: "vercel", Model: "model-b",
+		Outcome: "success", Duration: "1s", Terminal: "stop",
+		PromptTokensReported: 100, PromptTokensReportedMeasured: true,
+		PromptTokensCachedReported: 30, PromptTokensCachedReportedMeasured: true,
+		CompletionTokensReported: 40, CompletionTokensReportedMeasured: true,
+		ReasoningTokensReported: 5, ReasoningTokensReportedMeasured: true,
+	})
+	summaries := leafRows(t, log.leaf, "summary")
+	row := summaries[len(summaries)-1]
+	var tokens struct {
+		Prompt     *int64 `json:"prompt"`
+		Cached     *int64 `json:"cached"`
+		Completion *int64 `json:"completion"`
+		Reasoning  *int64 `json:"reasoning"`
+	}
+	if err := json.Unmarshal(row["tokenUsage"], &tokens); err != nil {
+		t.Fatalf("tokenUsage = %s: %v", row["tokenUsage"], err)
+	}
+	if tokens.Prompt == nil || *tokens.Prompt != 100 || tokens.Cached == nil || *tokens.Cached != 30 ||
+		tokens.Completion == nil || *tokens.Completion != 40 || tokens.Reasoning == nil || *tokens.Reasoning != 5 {
+		t.Fatalf("tokens = %+v", tokens)
+	}
+}
+
 // A crash leaves the lock held by a process that is gone. The next instance
 // offers verified same-host proof and reclaims it at once; a live holder is
 // still refused (TestAgentLogClaimIsAKuduLock).

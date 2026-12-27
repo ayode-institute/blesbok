@@ -121,6 +121,47 @@ func TestRedactPayloadMasksCompoundCredentialValues(t *testing.T) {
 	}
 }
 
+// Token-usage counts are measurements, not credentials. The credential-key
+// rule matches any key containing "token", so the summary row's numeric
+// tokenUsage object must be exempted without weakening the rule for any other
+// value shape under the same key.
+func TestRedactPayloadPreservesTokenUsageCounts(t *testing.T) {
+	body := `{"tokenUsage":{"prompt":100,"cached":30,"completion":40,"reasoning":5},"note":"` + fixtureAWSKey + `"}`
+	out, count, err := redactPayload([]byte(body))
+	if err != nil {
+		t.Fatalf("redactPayload: %v", err)
+	}
+	if count == 0 {
+		t.Fatalf("the credential in the same body was not redacted: %s", out)
+	}
+	if strings.Contains(string(out), fixtureAWSKey) {
+		t.Fatalf("aws key survived redaction: %s", out)
+	}
+	if !strings.Contains(string(out), `"tokenUsage":{"prompt":100,"cached":30,"completion":40,"reasoning":5}`) {
+		t.Fatalf("numeric tokenUsage was redacted: %s", out)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("redacted body is not valid JSON: %s", out)
+	}
+	for _, negative := range []string{
+		`{"tokenUsage":"hunter2secret"}`,
+		`{"tokenUsage":{"prompt":"hunter2secret"}}`,
+		`{"tokenUsage":{"secret":123}}`,
+		`{"tokenUsage":[1,2,3]}`,
+	} {
+		out, count, err := redactPayload([]byte(negative))
+		if err != nil {
+			t.Fatalf("redactPayload(%s): %v", negative, err)
+		}
+		if count == 0 || strings.Contains(string(out), "hunter2secret") {
+			t.Fatalf("non-count tokenUsage value survived redaction for %s: %s", negative, out)
+		}
+		if !json.Valid(out) {
+			t.Fatalf("redacted body is not valid JSON for %s: %s", negative, out)
+		}
+	}
+}
+
 // TestRedactPayloadCompoundFailsClosed pins the two ways the value's END can be
 // wrong, both in the fail-closed direction:
 //
