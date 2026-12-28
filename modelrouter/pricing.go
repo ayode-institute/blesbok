@@ -24,6 +24,9 @@ import (
 type Price struct {
 	InputPerMillion  float64
 	OutputPerMillion float64
+	// ObservedAt is when the provider catalog was read. The HTTP catalog sets
+	// it per read; synthetic PriceSources may leave it zero.
+	ObservedAt time.Time
 }
 
 // PriceSource answers a provider's CURRENT published price for one model id.
@@ -88,7 +91,12 @@ func (c *HTTPPriceCatalog) Price(ctx context.Context, provider ProviderConfig, m
 	if response.StatusCode != http.StatusOK {
 		return Price{}, refuse("price catalog %s: status %d", endpoint, response.StatusCode)
 	}
-	return priceFromCatalog(body, modelID)
+	price, err := priceFromCatalog(body, modelID)
+	if err != nil {
+		return Price{}, err
+	}
+	price.ObservedAt = time.Now().UTC()
+	return price, nil
 }
 
 // catalogDocument is the shape both the OpenRouter and the AI Gateway catalogs
