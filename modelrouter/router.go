@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -835,8 +834,20 @@ type Router struct {
 	// gateway) or one fleet serve; keeping the order fixed for the process
 	// lifetime is what preserves the provider-side prompt cache and the
 	// reasoning continuation intra-operation.
-	stickyMu sync.Mutex
-	sticky   map[string][]ResolvedProfile
+	stickyMu      sync.Mutex
+	sticky        map[string][]ResolvedProfile
+	stickyPending map[string]*stickyInitialization
+}
+
+// stickyInitialization shares one in-flight first-use selection (including a
+// price catalog read) across concurrent callers for the same role, so the
+// gateway pins its order exactly once per process.
+type stickyInitialization struct {
+	done        chan struct{}
+	order       []ResolvedProfile
+	prices      map[string]Price
+	priceLookup string
+	err         error
 }
 
 // CooldownLookup reports whether one profile is currently cooling down in the
@@ -924,7 +935,8 @@ func NewRouter(cfg *Config, options ...RouterOption) *Router {
 		prices:    NewPriceCatalog(),
 		cooldowns: map[string]cooldownEntry{}, maxCooldown: 15 * time.Minute,
 		credentials: newCredentialBroker(false), sticky: map[string][]ResolvedProfile{},
-		build: BuildIdentity{Gateway: "modelrouter", BuildDate: "unknown", BuildRevision: "unknown", PID: os.Getpid()},
+		stickyPending: map[string]*stickyInitialization{},
+		build:         BuildIdentity{Gateway: "modelrouter", BuildDate: "unknown", BuildRevision: "unknown", PID: os.Getpid()},
 	}
 	for _, option := range options {
 		option(router)
@@ -995,13 +1007,16 @@ func (r *Router) TimeoutProblem() error {
 //
 // The order is STICKY for the lifetime of this Router. A private modelrouter
 // process serves exactly one coordinator run (start-agent-coordinator.sh starts
-// a dedicated gateway), so the `random` shuffle is resolved ONCE — on the first
-// request for a role — and every later request in that run reuses the same
-// provider+model. That is what preserves the provider-side prompt cache and the
-// reasoning continuation intra-operation; it also stops a `random` role from
-// silently switching provider between turns while a session model assertion says
-// otherwise. Credential and cooldown filtering is re-applied on every call, so
-// a failed provider is skipped without disturbing the pinned order (and it is
+// a dedicated gateway), so the `random` shuffle and — for a `price` role — the
+// current provider catalog read that orders choices cheapest-first are resolved
+// ONCE, on the first request for a role, and every later request in that run
+// reuses the same provider+model order. That is what preserves the
+// provider-side prompt cache and the reasoning continuation intra-operation; it
+// also stops a `random` role from silently switching provider between turns
+// while a session model assertion says otherwise, and makes a `price` role's
+// actual gateway calls follow the cheapest provider instead of configured
+// order. Credential and cooldown filtering is re-applied on every call, so a
+// failed provider is skipped without disturbing the pinned order (and it is
 // preferred again automatically once its cooldown expires). When EVERY pinned
 // choice is cooling down, the OLDEST block is lifted and that profile is
 // returned rather than an empty attempt list: the cooldowns are our own
@@ -1011,7 +1026,13 @@ func (r *Router) TimeoutProblem() error {
 // Order's output without claiming the probe first bypasses the once-per-block
 // bound, so Execute/ExecuteStream are the callers that honour it.
 func (r *Router) Order(agent string) ([]ResolvedProfile, []SkippedChoice, error) {
-	profiles, skipped, _, err := r.orderWithProbe(agent)
+	return r.OrderContext(context.Background(), agent)
+}
+
+// OrderContext is Order with a caller deadline for a `price` role's catalog
+// read during the first resolution of the sticky order.
+func (r *Router) OrderContext(ctx context.Context, agent string) ([]ResolvedProfile, []SkippedChoice, error) {
+	profiles, skipped, _, err := r.orderWithProbeContext(ctx, agent)
 	return profiles, skipped, err
 }
 
@@ -1019,24 +1040,22 @@ func (r *Router) Order(agent string) ([]ResolvedProfile, []SkippedChoice, error)
 // choice is cooling. The probe is NOT applied here: selection cannot know that
 // an attempt will follow, so the attempt site records it (markProbed).
 func (r *Router) orderWithProbe(agent string) ([]ResolvedProfile, []SkippedChoice, *blockedChoice, error) {
+	return r.orderWithProbeContext(context.Background(), agent)
+}
+
+func (r *Router) orderWithProbeContext(ctx context.Context, agent string) ([]ResolvedProfile, []SkippedChoice, *blockedChoice, error) {
 	agentConfig, ok := r.cfg.Agents[agent]
 	if !ok {
 		return nil, nil, nil, refuse("agent %q is not configured (configured: %s)", agent, strings.Join(r.cfg.Roles(), ", "))
 	}
-	profiles, err := r.cfg.Eligible(agent)
+	configured, err := r.cfg.Eligible(agent)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	r.stickyMu.Lock()
-	if pinned, present := r.sticky[agent]; present {
-		profiles = append([]ResolvedProfile(nil), pinned...)
-	} else {
-		if agentConfig.Selection == "random" {
-			r.rng.shuffle(len(profiles), func(i, j int) { profiles[i], profiles[j] = profiles[j], profiles[i] })
-		}
-		r.sticky[agent] = append([]ResolvedProfile(nil), profiles...)
+	profiles, prices, priceLookup, initialized, err := r.initialStickyOrder(ctx, agent, agentConfig, configured)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	r.stickyMu.Unlock()
 	eligible := make([]ResolvedProfile, 0, len(profiles))
 	blocked := make([]blockedChoice, 0, len(profiles))
 	skipped := []SkippedChoice{}
@@ -1062,7 +1081,110 @@ func (r *Router) orderWithProbe(agent string) ([]ResolvedProfile, []SkippedChoic
 			probe = &candidate
 		}
 	}
+	if initialized && r.observe != nil {
+		audit := buildSelectionAudit(agent, selectionSourceGateway, agentConfig, configured, eligible, skipped, prices, priceLookup, RequestIDFromContext(ctx))
+		r.observe("selection", audit)
+	}
 	return eligible, skipped, probe, nil
+}
+
+// initialStickyOrder pins the role's selection order once per gateway process.
+// It shares in-flight initialization so concurrent first calls perform one
+// price catalog read and emit one selection decision. The returned bool tells
+// the caller it performed that initialization and should publish the audit.
+func (r *Router) initialStickyOrder(ctx context.Context, agent string, agentConfig AgentConfig, configured []ResolvedProfile) ([]ResolvedProfile, map[string]Price, string, bool, error) {
+	for {
+		r.stickyMu.Lock()
+		if pinned, present := r.sticky[agent]; present {
+			r.stickyMu.Unlock()
+			return append([]ResolvedProfile(nil), pinned...), nil, "", false, nil
+		}
+		if pending, present := r.stickyPending[agent]; present {
+			r.stickyMu.Unlock()
+			select {
+			case <-pending.done:
+			case <-ctx.Done():
+				return nil, nil, "", false, ctx.Err()
+			}
+			r.stickyMu.Lock()
+			order := append([]ResolvedProfile(nil), pending.order...)
+			prices := pending.prices
+			priceLookup := pending.priceLookup
+			err := pending.err
+			r.stickyMu.Unlock()
+			if err != nil {
+				return nil, nil, "", false, err
+			}
+			return order, prices, priceLookup, false, nil
+		}
+		pending := &stickyInitialization{done: make(chan struct{})}
+		r.stickyPending[agent] = pending
+		r.stickyMu.Unlock()
+
+		order, prices, priceLookup, err := r.computeInitialOrder(ctx, agentConfig, configured)
+
+		r.stickyMu.Lock()
+		if err == nil {
+			r.sticky[agent] = append([]ResolvedProfile(nil), order...)
+		}
+		pending.order = append([]ResolvedProfile(nil), order...)
+		pending.prices = prices
+		pending.priceLookup = priceLookup
+		pending.err = err
+		delete(r.stickyPending, agent)
+		close(pending.done)
+		r.stickyMu.Unlock()
+		if err != nil {
+			return nil, nil, "", false, err
+		}
+		return append([]ResolvedProfile(nil), order...), prices, priceLookup, true, nil
+	}
+}
+
+// computeInitialOrder resolves the per-process sticky order for a role. For a
+// `price` role it reads the current provider catalogs once for the eligible
+// choices, orders them cheapest first, and keeps ineligible choices behind them
+// in configured order so they can recover later. A price it cannot read is an
+// error (fail closed), never a silent fallback to configured order.
+func (r *Router) computeInitialOrder(ctx context.Context, agentConfig AgentConfig, configured []ResolvedProfile) ([]ResolvedProfile, map[string]Price, string, error) {
+	ordered := append([]ResolvedProfile(nil), configured...)
+	switch agentConfig.Selection {
+	case "random":
+		r.rng.shuffle(len(ordered), func(i, j int) { ordered[i], ordered[j] = ordered[j], ordered[i] })
+		return ordered, nil, "", nil
+	case "price":
+		eligible := make([]ResolvedProfile, 0, len(configured))
+		for _, profile := range configured {
+			if _, present := r.credential(profile); !present {
+				continue
+			}
+			if state := r.cooldown(profile); state.active {
+				continue
+			}
+			eligible = append(eligible, profile)
+		}
+		if len(eligible) < 2 {
+			return ordered, nil, SelectionPriceLookupSkipped, nil
+		}
+		rows, prices, err := r.priceEligible(ctx, eligible)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		ordered = make([]ResolvedProfile, 0, len(configured))
+		placed := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			ordered = append(ordered, row.profile)
+			placed[row.profile.Label()] = true
+		}
+		for _, profile := range configured {
+			if !placed[profile.Label()] {
+				ordered = append(ordered, profile)
+			}
+		}
+		return ordered, prices, SelectionPriceLookupPerformed, nil
+	default:
+		return ordered, nil, "", nil
+	}
 }
 
 // credential resolves one profile's key (environment first, then the opt-in
@@ -1151,12 +1273,20 @@ func (r *Router) ResolveChoiceContext(ctx context.Context, agent string) (Resolv
 	// `price` orders the ELIGIBLE set by the providers' CURRENT prices, so the
 	// cheapest choice is first; it never draws from the random source, and a
 	// price it cannot read is an error rather than a silent fallback.
+	var prices map[string]Price
+	priceLookup := ""
 	if agentConfig.Selection == "price" {
-		ordered, priceErr := r.orderByPrice(ctx, eligible)
-		if priceErr != nil {
-			return ResolvedProfile{}, skipped, priceErr
+		if len(eligible) < 2 {
+			priceLookup = SelectionPriceLookupSkipped
+		} else {
+			rows, priceMap, priceErr := r.priceEligible(ctx, eligible)
+			if priceErr != nil {
+				return ResolvedProfile{}, skipped, priceErr
+			}
+			eligible = pricedProfiles(rows)
+			prices = priceMap
+			priceLookup = SelectionPriceLookupPerformed
 		}
-		eligible = ordered
 	}
 	// Filter first, then draw: the shuffle must see the ELIGIBLE set, and it
 	// must not run at all for `preferred`, which stays byte-identical to the
@@ -1164,45 +1294,12 @@ func (r *Router) ResolveChoiceContext(ctx context.Context, agent string) (Resolv
 	if agentConfig.Selection == "random" {
 		r.rng.shuffle(len(eligible), func(i, j int) { eligible[i], eligible[j] = eligible[j], eligible[i] })
 	}
-	return eligible[0], skipped, nil
-}
-
-// orderByPrice asks each eligible provider's catalog for the model's CURRENT
-// price and orders the choices cheapest first: input, then output, then the
-// configured order for a tie. A price that cannot be read is an ERROR — skipping
-// the unpriceable provider would silently select a more expensive one, which is
-// the opposite of what this mode is asked for.
-func (r *Router) orderByPrice(ctx context.Context, eligible []ResolvedProfile) ([]ResolvedProfile, error) {
-	if len(eligible) < 2 {
-		return eligible, nil
+	selected := eligible[0]
+	if r.observe != nil {
+		audit := buildSelectionAudit(agent, selectionSourceResolveChoice, agentConfig, profiles, eligible, skipped, prices, priceLookup, RequestIDFromContext(ctx))
+		r.observe("selection", audit)
 	}
-	type priced struct {
-		profile ResolvedProfile
-		price   Price
-	}
-	rows := make([]priced, 0, len(eligible))
-	for _, profile := range eligible {
-		provider, ok := r.cfg.Providers[profile.Provider]
-		if !ok {
-			return nil, refuse("price selection: provider %q is not configured", profile.Provider)
-		}
-		price, err := r.prices.Price(ctx, provider, profile.ModelID)
-		if err != nil {
-			return nil, refuse("price selection for role %q: %v", profile.Agent, err)
-		}
-		rows = append(rows, priced{profile: profile, price: price})
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		if rows[i].price.InputPerMillion != rows[j].price.InputPerMillion {
-			return rows[i].price.InputPerMillion < rows[j].price.InputPerMillion
-		}
-		return rows[i].price.OutputPerMillion < rows[j].price.OutputPerMillion
-	})
-	ordered := make([]ResolvedProfile, len(rows))
-	for index, row := range rows {
-		ordered[index] = row.profile
-	}
-	return ordered, nil
+	return selected, skipped, nil
 }
 
 // dropSkipped removes one profile's skip entry. A lifted block is ATTEMPTED, so
@@ -1500,7 +1597,7 @@ func (r *Router) execute(ctx context.Context, agent string, body map[string]json
 			resultErr = errors.Join(resultErr, e)
 		}
 	}()
-	profiles, skipped, probe, err := r.orderWithProbe(agent)
+	profiles, skipped, probe, err := r.orderWithProbeContext(ctx, agent)
 	if err != nil {
 		return nil, err
 	}
@@ -1794,7 +1891,7 @@ func (r *Router) ExecuteStream(ctx context.Context, agent string, body map[strin
 			resultErr = errors.Join(resultErr, e)
 		}
 	}()
-	profiles, skipped, probe, err := r.orderWithProbe(agent)
+	profiles, skipped, probe, err := r.orderWithProbeContext(ctx, agent)
 	if err != nil {
 		return nil, err
 	}
@@ -3003,7 +3100,8 @@ func WithTransportDecorator(wrap func(http.RoundTripper) http.RoundTripper) Rout
 	return func(r *Router) { r.decorateTransport = wrap }
 }
 
-// WithObserver records provider and credential state transitions without keys.
+// WithObserver records provider, credential and selection state transitions
+// without keys.
 func WithObserver(observe func(string, any)) RouterOption {
 	return func(r *Router) { r.observe = observe }
 }

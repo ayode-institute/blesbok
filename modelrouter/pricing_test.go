@@ -90,6 +90,9 @@ func TestPriceReadsTheProvidersOwnCatalog(t *testing.T) {
 	if price.InputPerMillion != 0.5 || price.OutputPerMillion != 1 {
 		t.Fatalf("price = %+v", price)
 	}
+	if price.ObservedAt.IsZero() {
+		t.Fatal("HTTP catalog read did not stamp its observation time")
+	}
 }
 
 // stubPrices answers from a table keyed by provider base URL, so the selection

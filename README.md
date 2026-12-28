@@ -102,11 +102,22 @@ gateway's sticky order; neither mode calls an inference provider, although the
 optional credential broker may read the local OpenCode service. `price` asks each
 eligible provider's own model catalog (`<base_url>/models`) for the model's
 CURRENT price and takes the cheapest — input first, then output, then configured
-order — so it is the one mode that makes a catalog read at selection time. When
-at least two choices are eligible, a price it cannot read is an error rather than
-a fallback: selecting an unpriced provider would buy at an unknown price. A role
-with one eligible choice is selected without a catalog read. There is no cache
-yet.
+order — so it is the one mode that makes a catalog read at selection time. The
+gateway resolves and pins that price-derived order on the role's first request,
+then falls back through it in that order; `-resolve-choice` resolves the same
+order for the CLI. When at least two choices are eligible, a price it cannot read
+is an error rather than a fallback: selecting an unpriced provider would buy at
+an unknown price. A role with one eligible choice is selected without a catalog
+read. There is no cache yet.
+
+Both the gateway's pinned selection and every `-resolve-choice` resolution with
+an observer installed emit a `selection` audit record: the role and mode, every
+configured choice with its configured position, eligibility and skip reason, the
+effective rank, the chosen provider/profile/model/effort, the ranking criteria
+and reason, and — for `price` — each eligible provider's current input and output
+price per million with the catalog read time. The gateway writes that record to
+its run journal (collection `selection`), so the reason a model was chosen
+remains readable after the fact.
 
 Supply credentials through the environment variables named by the configuration:
 
@@ -500,9 +511,9 @@ legacy way.
 
 A **legacy projected run's** `@` files have no extension in the mount. The
 current raw journal carries the collections `requests`, `errors`, `streams`,
-`payloads`, `providers`, `credentials`, `progress`, `events`, `manifest`,
-`instructions`, `modelrouter` and `lifecycle`; pre-storage-v2 captures may also
-carry older names. A raw event envelope has `version`, `router`, `run`,
+`payloads`, `providers`, `credentials`, `progress`, `selection`, `events`,
+`manifest`, `instructions`, `modelrouter` and `lifecycle`; pre-storage-v2
+captures may also carry older names. A raw event envelope has `version`, `router`, `run`,
 monotonically increasing `sequence`, UTC `time`, `collection` and `data`. A
 **legacy projected row** instead uses Blesbok's `records.Record` shape described
 below. Sassaby adds its own metadata trailer when files are read. Sort by
@@ -563,8 +574,9 @@ The journal preserves inbound requests (including malformed and unauthorized
 ones), HTTP headers with credential values removed, outbound provider requests,
 successful and failed provider response bodies, SSE frames, client output,
 routing attempts, timings, usage reported by providers, attribution, credential
-availability/source, cooldown changes, errors, runtime events, and startup
-snapshots. No retention deletion or sampling is enabled.
+availability/source, cooldown changes, model-selection choices/ranks and current
+provider prices (`selection`), errors, runtime events, and startup snapshots. No
+retention deletion or sampling is enabled.
 
 Streaming client-output capture and its byte count describe bytes accepted by
 the response writer. Failed writes contribute only their accepted prefix. The CLI

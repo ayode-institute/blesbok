@@ -40,8 +40,8 @@ import (
 //
 // `price` asks each eligible provider's own catalog for the model's current
 // price and takes the cheapest (input first, then output, then configured
-// order). It makes network reads at creation time; `preferred` and `random`
-// never do.
+// order). It makes network reads at selection time — `-resolve-choice` and the
+// gateway's first sticky selection for a role; `preferred` and `random` never do.
 var SupportedSelectionModes = []string{"preferred", "random", "price"}
 
 // SupportedAPI is the only provider API adapter this package implements.
