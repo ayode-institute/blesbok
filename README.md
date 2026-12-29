@@ -137,6 +137,8 @@ An OpenCode service is not needed for environment-only use.
 
 Blesbok has no user-level configuration file. `-config <path>` names the agent projection — `providers` and `agents` in one document — that its parent (Klipspringer, or `hartebeest plan`) materializes for the run. Provider credentials come from the environment variables the document names (`api_key_env`), never from the file.
 
+Following the Antelope user-configuration convention, any future Blesbok user configuration must live under `$XDG_CONFIG_HOME/blesbok/` (default `~/.config/blesbok/`), with `config.json` as the primary file. Per-run projections, state, and credentials remain outside user configuration.
+
 Related inputs: `-token-env` names the bearer-token variable (default
 `MODELROUTER_AUTH_TOKEN`; `MODELROUTER_API_KEY` is also accepted),
 `-attribution-run-id` sets the launch-scoped run, `MODELROUTER_TRACE_DIR` pins
