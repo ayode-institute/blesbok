@@ -1648,7 +1648,7 @@ func (l *agentLog) claimLock() error {
 		}
 	}
 	if err != nil {
-		if errors.Is(err, kudu.ErrDenied) || errors.Is(err, kudu.ErrLockNotSuspect) {
+		if errors.Is(err, kudu.ErrDenied) || errors.Is(err, kudu.ErrQueueRequired) || errors.Is(err, kudu.ErrLockNotSuspect) {
 			return fmt.Errorf("%w: %v", ErrAgentLogClaim, err)
 		}
 		return fmt.Errorf("agent-log: claim %s: %w", l.claimResource(), err)

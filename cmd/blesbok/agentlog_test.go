@@ -1521,3 +1521,46 @@ func TestAgentLogPausedProcessDeathIsStillDead(t *testing.T) {
 		t.Fatalf("dead paused process verdict = %q, want dead", got)
 	}
 }
+
+// queueRefusingClaim returns Kudu's queue-required refusal without touching the
+// store; the embedded interface satisfies the other methods for the test.
+type queueRefusingClaim struct {
+	claimClient
+	calls int
+}
+
+func (c *queueRefusingClaim) Acquire(context.Context, kudu.AcquireRequest) (kudu.Grant, error) {
+	c.calls++
+	return kudu.Grant{}, &kudu.QueueRequiredError{Waiters: []kudu.WaitTicketView{{
+		WaitTicket: kudu.WaitTicket{ID: "tkt_ahead", ExpiresAt: time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)},
+		Position:   1,
+	}}}
+}
+
+// A queue-required refusal is a refused live claim, not an internal error; no
+// reclaim is attempted against the queued waiter.
+func TestAgentLogQueueRequiredRefusalIsAFatalClaimRefusal(t *testing.T) {
+	client := &queueRefusingClaim{}
+	store, err := runstore.New(t.TempDir(), "atlas", agentIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log := &agentLog{
+		claim:   client,
+		store:   store,
+		options: agentLogOptions{issueRef: "owner/project#1"},
+	}
+	err = log.claimLock()
+	if !errors.Is(err, ErrAgentLogClaim) {
+		t.Fatalf("claimLock error = %v, want ErrAgentLogClaim", err)
+	}
+	if client.calls != 1 {
+		t.Fatalf("Acquire calls = %d, want one with no reclaim retry", client.calls)
+	}
+	for _, want := range []string{"queue-governed", "tkt_ahead"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must contain %q", err, want)
+		}
+	}
+}
