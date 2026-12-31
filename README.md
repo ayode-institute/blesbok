@@ -11,7 +11,9 @@ https://ayode.institute
 Blesbok is a local, authenticated model-routing gateway written in Go. It routes
 OpenAI-compatible chat-completion requests through configured Vercel AI Gateway
 and OpenRouter profiles, with ordered, randomized or price-aware selection, provider cooldowns,
-and fallback before a response has committed to the client.
+and fallback before a response has committed to the client. Blesbok exposes no
+MCP server or MCP tool surface; its interface is the loopback HTTP gateway and
+the `blesbok`/`validate-models` CLIs.
 
 ![A blesbok on Highveld grassland in the Free State, South Africa](https://upload.wikimedia.org/wikipedia/commons/thumb/3/3b/Blesbok_%28Damaliscus_pygargus_phillipsi%29_male_..._%2854272001343%29.jpg/960px-Blesbok_%28Damaliscus_pygargus_phillipsi%29_male_..._%2854272001343%29.jpg)
 
@@ -81,7 +83,7 @@ Tests use local fake HTTP
 providers and do not require credentials or paid inference. The filesystem tests
 need a writable, disk-backed home directory; HTTP tests need loopback sockets.
 To exercise a real temporary Sassaby mount (unmounted by the test), run
-`SASSABY_TEST_BINARY="$(command -v sassaby)" go test ./runstore -run TestSassabyMountIntegration -v`.
+`SASSABY_TEST_BINARY="$(command -v sassaby)" go test ./cmd/blesbok -run 'TestAgentLogOnRealMount|TestAuditWritesNoProjectionToSassaby|TestDurableRunLifecycle' -v`.
 
 ## Configure
 
@@ -128,9 +130,10 @@ export MODELROUTER_AUTH_TOKEN="$(openssl rand -hex 32)"
 export MODELROUTER_NO_SERVICE_BROKER=1
 ```
 
-The optional OpenCode credential broker remains available when
-`MODELROUTER_NO_SERVICE_BROKER` is unset. It reads the service registration at
-`OPENCODE_SOURCE_REGISTRATION`, or `${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json`.
+The optional OpenCode credential broker is enabled unless
+`MODELROUTER_NO_SERVICE_BROKER=1` (empty, unset or any other value enables it).
+It reads the service registration at `OPENCODE_SOURCE_REGISTRATION`, or
+`${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json`.
 An OpenCode service is not needed for environment-only use.
 
 ## Configuration files
@@ -141,9 +144,24 @@ Following the Antelope user-configuration convention, any future Blesbok user co
 
 Related inputs: `-token-env` names the bearer-token variable (default
 `MODELROUTER_AUTH_TOKEN`; `MODELROUTER_API_KEY` is also accepted),
-`-attribution-run-id` sets the launch-scoped run, `MODELROUTER_TRACE_DIR` pins
-tracing when `-trace-dir` is not given, and `MODELROUTER_COOLDOWN_FILE` names the
-user-level provider cooldown list read by `-resolve-choice`.
+`-attribution-run-id` sets the launch-scoped run, and
+`MODELROUTER_COOLDOWN_FILE` names the user-level provider cooldown list read by
+`-resolve-choice`. `-trace-dir` is rejected (`-trace-dir is replaced by
+-state-root`); in an instruction-bound gateway the trace directory is the raw
+run directory, and `MODELROUTER_TRACE_DIR` is only relevant to a library/serve
+path without an audit store.
+
+Configuration validation is strict: provider `api` must be exactly
+`chat-completions`; `base_url` must be absolute HTTPS without credentials, query,
+fragment or trailing slash (plain HTTP only for loopback); `api_key_env` must be
+an uppercase environment name; provider/profile/role names match
+`^[A-Za-z0-9][A-Za-z0-9._-]*$`. Model `parameters` are allowlisted (`reasoning`,
+`temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `top_k`,
+`presence_penalty`, `frequency_penalty`, `seed`, `stop`), with reserved request
+keys refused; reasoning keys are `effort`, `enabled`, `max_tokens`, `summary`.
+An agent may list each provider at most once; duplicate keys, unknown keys,
+missing required keys and trailing JSON are refused. `selection` is required and
+must be `preferred`, `random` or `price`.
 
 ## Validate and run
 
@@ -159,9 +177,15 @@ live provider catalogs and launch:
 ```
 
 In normal mode the gateway refuses missing, failed, or mismatched validation
-reports. Changing configuration requires a new report. Local offline validation is available using
-`-offline -snapshot <catalog-snapshot.json>`; an offline report also requires
-`MODEL_CATALOG_MODE=offline` at launch and is refused in CI. This explicit local
+reports. Changing configuration requires a new report. `validate-models` also
+accepts `-write-snapshot <path>`, `-json`, `-timeout` (default 30s) and defaults
+`-config` to `agents.json` (resolved cwd-relative, then Git-root-relative) and
+`-report` to `.build/model-validation-report.json` (empty disables); a
+pre-existing report is removed before validating, diagnostics exit `1` and remove
+the stale report, and `-offline` refuses when either `CI` or `GITHUB_ACTIONS` is
+set. Local offline validation uses `-offline -snapshot <catalog-snapshot.json>`;
+an offline report also requires `MODEL_CATALOG_MODE=offline` at launch and is
+refused in CI. This explicit local
 launch override bypasses report binding entirely; use it only for local testing. The captured snapshot
 under `modelrouter/testdata` is for regression tests, not current catalog evidence.
 
@@ -175,14 +199,41 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 The gateway also exposes `/v1/models`, `/v1/progress/<scope>`, `POST /v1/resume`
 and `/healthz`. It binds to loopback and requires a bearer token of at least 16
 characters. Run `./bin/blesbok -help` for ready-file publication, parent-process
-supervision, tracing, and attribution flags.
+supervision, tracing, and attribution flags. Positional subcommands are rejected;
+`-help` prints Go flag usage and exits `1`, and both executables use exit `0` for
+success and `1` for errors (`install.sh` uses `0`, `1`, and `2` for an unknown
+option).
+
+`/v1/models` returns `{"object":"list","data":[{"id":"<role>/<profile>",
+"object":"model","owned_by":"modelrouter","reasoning":{...},"variants":[...]}]}`;
+a chat `model` accepts `<role>/<profile>` or `modelrouter/<role>/<profile>`. The
+chat request allowlist is `model`, `messages` (required), `tools`,
+`tool_choice`, `parallel_tool_calls`, `stream`, `stream_options`, `temperature`,
+`top_p`, `max_tokens`, `max_completion_tokens`, `response_format`, `stop`,
+`user`, `metadata`, `store`, `n`, `presence_penalty`, `frequency_penalty`,
+`logit_bias`, `seed`, `service_tier`, `prompt_cache_key` and
+`safety_identifier`; unsupported fields are refused by name. Responses carry
+`X-Modelrouter-Request-Id` and success `X-ModelRouter-Provider`/`-Profile`/
+`-Attempts`; errors carry `X-ModelRouter-Attempts`/`-Last-Failure` and
+`X-Should-Retry:false` on pin, lifecycle, context-budget and empty-completion
+failures. Liveness also accepts `X-Klipspringer-Session-Id`,
+`X-Opencode-Session-Id`, and `X-Opencode-Session`.
+
+Optional pin headers `X-Modelrouter-Pin-Provider`, `-Pin-Model`, and
+`-Pin-Effort` force a recorded provider/model/effort on `/v1/chat/completions`;
+an incomplete or conflicting pin is refused with HTTP 409 (`pin_mismatch` /
+`pin_unavailable`, `X-Should-Retry:false`). Replaying bytes from `/v1/resume`
+therefore requires resending the recorded pin and the recorded provider, model
+and effort travel as `X-ModelRouter-Recorded-Provider`, `-Model` and `-Effort`
+headers.
 
 `POST /v1/resume` accepts `{"run":"<run directory relative to the resume root>","req_id":"<recorded call id>"}`
-and returns the exact recorded request bytes. `-resume-root` names the root
+and returns the exact recorded request bytes (400 invalid request/reference, 404
+unknown run/request, 405 POST only, 500 payload unreadable/mismatch, 503 no resume
+root). `-resume-root` names the root
 (default `<state-root>/raw` when `-state-root` is set; without either the
-endpoint answers 503). The recorded provider, model and effort travel as
-`X-ModelRouter-Recorded-Provider`, `-Model` and `-Effort` headers, and a terminal
-stream frame may carry a `resume` reference.
+endpoint answers 503). Only the post-content partial-stream terminal error frame
+carries a `resume` reference; the pre-content terminal error frame does not.
 
 ### Run attribution
 
@@ -220,6 +271,12 @@ Resolve a configured role without calling an inference provider:
 ```sh
 ./bin/blesbok -config examples/agents.json -resolve-choice -role assistant -format json
 ```
+
+`-resolve-choice` requires `-role`. `-format` supports `selector` (default,
+`provider/profile[#effort]`), `fields` (`provider<TAB>profile<TAB>effort`), `flags`
+(`--opencode-model ... [--opencode-variant ...]`), and `json` (`role`, `provider`,
+`profile`, `model`, `effort`); missing/unknown roles, unknown formats and no
+available choice return errors (exit `1`).
 
 `MODELROUTER_*` names and the `modelrouter/role/profile` resolver namespace are
 retained for client compatibility. The standalone executable is named `blesbok`.
@@ -303,10 +360,12 @@ Provider-reported cache and generation counts are recorded on the attempt:
 
 | field | meaning |
 |---|---|
+| `prompt_tokens_reported` | total prompt tokens reported by the provider |
 | `prompt_tokens_cached_reported` | prompt tokens the provider served from cache |
 | `prompt_tokens_cache_write_reported` | prompt tokens written into the cache |
 | `completion_tokens_reported` | generated tokens |
 | `reasoning_tokens_reported` | the reasoning share of the generated tokens |
+| `cost_usd` | the provider-reported charge (canonical decimal in the typed lifecycle; float on the attempt record) |
 
 Each is paired with a `_measured` flag: a provider-reported ZERO is a measured
 zero, while a frame that carries no count leaves the value unmeasured. Cache
@@ -326,13 +385,14 @@ non-streaming completion carries its counts in the response body, which this pat
 does not parse. Tracked in the consuming backend's issue tracker.
 
 Each provider attempt is also written to the raw journal as a `modelrouter`
-row. A legacy run's checked replay can publish those rows to a RUN-LEVEL
-`@modelrouter` table — one `<run>/@modelrouter` file, one JSONL row per attempt —
-so a field is addressable directly rather than only through a journal offset.
-**New gateway runs do not publish that table**: the journal is authoritative and
-the attempt record is read from it.
+row. Historical builds also produced a RUN-LEVEL `@modelrouter` table
+(`<run>/@modelrouter`, one JSONL row per attempt) or a `@progress` collection;
+**the replay command, Sassaby projector and `projection-v1` writer were removed**.
+A new gateway run writes no per-run projection, `@modelrouter` or `@progress`
+collection: the raw journal and its attempt rows are the sole evidence authority
+and no replay or repair command exists.
 
-Legacy replay's table has this shape:
+For reference, a legacy `@modelrouter` row was addressable as:
 
 ```bash
 cat '@modelrouter[_last].deadlines.context_budget_fraction'
@@ -344,20 +404,13 @@ cat  @modelrouter._count
 cat '@modelrouter[_first]'
 ```
 
-It is an OWNED TABLE, not a projection collection: it holds the records
-themselves rather than capture-event references, so it is exempt from the
-projection's canonical encoding (which accepts only integer JSON numbers) and from the
-decode-on-verify a collection write performs. Selection follows JSONL file
-order; Sassaby appends a `{"_metadata":…}` trailer to every snapshot, and a
-selector read carries it after the value.
+Legacy tables were owned tables, not projection collections; selection followed
+JSONL file order, and Sassaby appended a `{"_metadata":…}` trailer to every
+snapshot.
 
 The journal row and its `@events` capture-event were written by builds that
 still projected. A new run keeps only the journal row; the raw capture and its
-digest chain are unchanged, and nothing is silently migrated. A legacy replay
-rebuilds the table from the journal rows, and a checked destination repairs it
-if it differs. The raw provider bytes are never embedded:
-they are captured per frame as content-addressed payloads and referenced, so the
-table cannot grow into the per-file byte bound.
+digest chain are unchanged, and nothing is silently migrated.
 
 A record whose marshalled size exceeds 2 MiB is journalled as a
 `{"large_record": <payload descriptor>, "encoding": "json", "correlation": …}`
@@ -378,14 +431,18 @@ this sequence, including answer generation after stream commitment. Duplicate
 frames, whitespace, tool names/IDs and other metadata do not. Reasoning and
 answer/tool text have separate fingerprint domains. Activity alone does not
 advance the sequence. An unknown
-scope returns zero counters without allocating state. Scopes cannot change roles,
+scope returns zero counters without allocating state. scopes cannot change roles,
 are bounded to 64 per gateway, and inactive scopes expire after one hour when a
-new request is admitted. Each scope retains up to 100,000 unique fingerprints;
-beyond that bound no further progress is credited. Retries share deduplication.
-The scope header is not forwarded to providers. This counter API exposes no prompt
+new request is admitted. The content-fingerprint dedupe map is a hard cap of
+100,000 unique fingerprints per scope: beyond it no further sequence advancement
+or `progress` row is credited for new fingerprints. Frame-identity counters use
+a sliding `IdentitySet` capped at 100,000 that evicts the oldest identity, so
+frame/reasoning/content/tool-argument counters continue advancing past 100,000
+distinct frames; the per-attempt progress fingerprint map has the same 100,000
+hard cap. Retries share deduplication. The scope header is not forwarded to
+providers. This counter API exposes no prompt
 or generated text. Each advancement is journaled as a `progress` row. A new run
-writes no `@progress` Sassaby collection; a legacy replay publishes capture
-references under that name.
+writes no `@progress` Sassaby collection.
 
 The CLI audit transport honors the router's non-streaming success/error body
 budgets before buffering response bytes. The router communicates its limit via
@@ -419,20 +476,21 @@ store, including across containers. Directory creation is exclusive: an existing
 path refuses initialization instead of overwriting evidence.
 
 The event/receipt `run` field contains this full relative path. The compatibility
-field `router` now equals the configured role. Historical alphabetic router/run
-journals remain retained in their original locations; new replay refuses their
-unsupported format without moving or rewriting them.
+field `router` now equals the configured role. Historical alphabetic router/run journals remain retained in their original locations and are not moved or rewritten; there is no replay command.
 Use an updated Sassaby build supporting `[A-Za-z0-9_-]+` directory components.
 The agent-log append explicitly creates the leaf through the validated mount; it
-does not rely on implicit directory creation. A legacy replay creates the
-projection directories it was explicitly asked to write. Directory-creation
+does not rely on implicit directory creation. Directory-creation
 failures are counted as publish failures, and the raw journal remains available
 for recovery.
+
+A regular non-FUSE directory is accepted for plain-file/test `O_APPEND` append
+semantics rather than refused as an unstructured mount.
 
 State defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/blesbok`.
 `--state-root` overrides `BLESBOK_STATE_ROOT`. The raw root must be an absolute,
 persistent path: volatile filesystems and `.artifacts` directories are refused.
-`--trace-dir` is replaced by these per-run settings.
+`--trace-dir` is rejected; the instruction-bound gateway's trace directory is the
+raw run directory, and `MODELROUTER_TRACE_DIR` is ignored there.
 
 Prepare the parallel structured store before starting a gateway that uses the
 agent log. In a separate terminal, keep Sassaby running in the foreground:
@@ -514,7 +572,10 @@ legacy way.
 A **legacy projected run's** `@` files have no extension in the mount. The
 current raw journal carries the collections `requests`, `errors`, `streams`,
 `payloads`, `providers`, `credentials`, `progress`, `selection`, `events`,
-`manifest`, `instructions`, `modelrouter` and `lifecycle`; pre-storage-v2
+`manifest`, `instructions`, `modelrouter` and `lifecycle`, along with `calls`,
+`attempts`, `attribution` and `requestids` from the tracing/attribution recorders
+and the marked agent-log collections `provider`, `liveness`, `session` and
+`summary` when agent-log mode is enabled; pre-storage-v2
 captures may also carry older names. A raw event envelope has `version`, `router`, `run`,
 monotonically increasing `sequence`, UTC `time`, `collection` and `data`. A
 **legacy projected row** instead uses Blesbok's `records.Record` shape described
@@ -637,8 +698,10 @@ contract for such a line is narrow and additive:
 
 A sink failure neither fails the request nor stops the run: the raw journal
 remains authoritative, the gateway keeps serving, the first failure is logged
-once and reported, and the same lines can be delivered again later. Omitting
-`-record-sink` leaves a standalone gateway that needs no collector at all.
+once and reported, and the failed line remains in the raw journal for external
+re-posting by an operator or tool (there is no automatic redelivery or replay
+command). Omitting `-record-sink` leaves a standalone gateway that needs no
+collector at all.
 
 ### Agent log
 
@@ -651,7 +714,7 @@ four-collection leaf.
 
 ```sh
 ./bin/blesbok -config examples/agents.json -instructions manifest.json ... \
-  -agent-leaf /mnt/sassaby/orchestrator/00/00/00/01/orchestrator-00001491 \
+  -agent-leaf /mnt/sassaby/orchestrator/00/00/14/91/orchestrator-00001491 \
   -agent-issue-ref ayode-institute/orchestrator#1491 \
   -agent-issue 1491 -agent-instance instance-7 -agent-role agent-reviewer \
   -agent-pid 4242 -agent-step implemented \
@@ -660,19 +723,19 @@ four-collection leaf.
   -log-dir "$HOME/eland/orchestrator/1491/logs/<run-id>/telemetry"
 ```
 
-Nothing is derived. The leaf, the canonical issue, the instance and the pid are
-supplied by the launcher; blesbok never computes a leaf from a project and an
-issue number. `-agent-ready-file <absolute path>` records the launcher's readiness
+The leaf, canonical issue, instance and pid are supplied by the launcher; when
+both integer issue flags are absent, blesbok derives the issue number from the
+leaf (whose four shards and final eight digits must agree with each other). An
+explicit `-agent-issue` is checked against `-agent-issue-ref` rather than the
+leaf suffix. `-agent-ready-file <absolute path>` records the launcher's readiness
 document on the ready row. An absent `-agent-leaf` is the OFF state, exactly as
 attribution is opt-in. Nothing else is inferred: an incomplete identity is refused before the
 router starts, and one instance serves exactly one issue (an `-agent-issue` that
 disagrees with `-attribution-issue`, or an agent log with no issue at all, is
 refused with no write). `-agent-issue-ref` is the canonical
-`owner/repository#number` every row carries; it is checked against the leaf, whose
-project and final eight digits must name the same repository and issue. When
-neither integer issue flag is given, the number still comes from the leaf, but
-the canonical ref is required: the owner is the one part of the address a leaf
-cannot encode.
+`owner/repository#number` every row carries; when neither integer issue flag is
+given, the number still comes from the leaf, but the canonical ref is required:
+the owner is the one part of the address a leaf cannot encode.
 
 A launcher that cannot know the pid at startup omits `-agent-pid` and passes
 `-parent-pid <launcher-pid>` and `-agent-token-env NAME`, the environment variable
@@ -729,10 +792,14 @@ liveness snapshot as JSON without publishing a row or advancing the observer's
 clock. It carries the row fields (`state`, `verdict`, `idleMs`,
 `lastProgressAt`, `progressSeq`, `sinceStart`, observed `sessionId`/`model`) plus
 `alive`, `paused` and `activeRequests`, so a launcher or supervisor can report
-current status from the gateway that owns the liveness decision. `activeRequests`
-is the gateway's progress-registry count of in-flight `/v1/chat/completions`
-requests: while `paused` is true, a non-zero count means the pause is still
-pending on a running model request; zero means the model side is quiescent.
+current status from the gateway that owns the liveness decision. In the current
+production wiring, `activeRequests` is `AgentLogSnapshot().Active`, the active
+scope count for the agent-log scope (`progress.begin` once while the agent log is
+enabled, closed by `CloseAgentLogScope`); it is normally `1` for the gateway's
+lifetime while agent logging is on rather than the number of in-flight
+`/v1/chat/completions` requests. A non-zero value while `paused` therefore does
+not by itself mean the pause is pending on a running model request; the
+pause/liveness gate reports that separately.
 
 Storage v2 keeps **`@session` and `@summary` in Sassaby** and moves the liveness
 and provider telemetry streams to the issue tree. Pass all three flags:
@@ -817,8 +884,12 @@ zero-filled, and the verdict never depends on it. The idle timeout is
 paused the agent through `/v1/agent/pause`.
 
 The agent log's claim is a **Kudu lock** in its own store at
-`<root>/agentlog-fleet`, on the resource
-`agentlog:<owner>/<repository>#<issue>`. It is deliberately separate from the
+`<root>/agentlog-fleet`, on the lowercased resource
+`agentlog:<owner>/<repository>#<issue>`. Kudu's flat audit history for it is
+written beside the mount at
+`<state-root>/.kudu-history/sassaby/agentlog-fleet` (derived from the mount and
+store basenames); the mount holds only the live lease document. It is
+deliberately separate from the
 route's `<root>/fleet`: a lock row is not a lease row, so sharing that document
 would force every fleet consumer onto the same Kudu schema and share a CAS
 target with this writer's 30 s heartbeat. An observer claims
@@ -829,20 +900,18 @@ write except the local storage-v2 liveness snapshot (which uses the cached
 claim state so registry latency cannot delay its publication), and releases it
 on stop. A lock a successor has broken refuses every later write:
 the old writer cannot append to the log after its claim was taken. A suspect
-lock still holds, and the writer renews before writing. A **live** holder
-refuses a launch — the only agent-log failure that does — and Kudu's error names
-the holder. A crashed holder's lock is reclaimed by the next instance with
+lock still holds, and the writer renews before writing. A **denied holder** (`ErrDenied`), a **queue-governed store**
+(`ErrQueueRequired` in Kudu v0.7, naming a queued waiter rather than a live
+holder), `ErrLockNotSuspect`, and other claim/store initialization errors are
+fatal launch refusals; only publish failures after startup are counted as
+`logFailures`. A crashed holder's lock is reclaimed by the next instance with
 verified same-host proof (a changed boot, or a PID that is gone or reused); a
 holder on another host, or one whose proof cannot be verified, stays refused.
-Every other publish failure is counted: it appears as `logFailures` in the next
-liveness snapshot (or legacy row) and in the stop row, and it never aborts a
-model call.
 
 A row is journaled marked (`"unprojected": true`) before it is published, so the
-raw capture stays complete while no run-tree collection is derived from it, live
-or at replay. Replay refuses a marked row that lost its marker rather than
-projecting it, and the four collections above are reserved for the agent log:
-`Record` refuses them and `RecordRaw` refuses every other name. The
+raw capture stays complete while no run-tree collection is derived from it. The
+four agent-log collections are reserved: `Record` refuses them and `RecordRaw`
+refuses every other name. The
 `@interventions` collection is not Blesbok's: Eland owns it.
 
 ### Permanent process identity
@@ -859,7 +928,7 @@ These fields are captured at initialization for every run, including runs withou
 issue attribution. Startup fails if the process identity cannot be read. They
 remain in the raw journal after shutdown. Read the run's raw `manifest.json`
 directly; it is the authority. A legacy run's projected `@manifest` record, if it
-was written by an older build, retains a verified reference across replay:
+was written by an older build, retains a verified reference:
 `@manifest[0]["captureEvent"].artifact` names the raw range to verify and read.
 New runs write no `@manifest` projection. The separate `events` row of kind
 `initialized` carries only its kind; the manifest holds the identity fields.
@@ -1003,6 +1072,18 @@ name in this repository's examples and tests (`assistant`, `router`,
 vocabulary, chosen to prove the library is role-agnostic — never a real agent's
 name.
 
+`modelrouter.Timeouts` defaults include `Dial` 10s, `FirstByte` 120s, `IdleChunk`
+60s, `HeartbeatCeiling` 3m, `TotalCallDeadline` 0 (optional hard cap),
+`ErrorBody` 1 MiB, `ResponseBody` 16 MiB, `StreamBody` 64 MiB,
+`PreContentBuffer` 16 MiB, `ContextBudgetFraction` 0.8 and `NoContentProgress`
+15m. An invalid timeout set is not partially applied: `NewRouter` falls back to
+the whole default set and reports `TimeoutProblem` (also recorded as
+`timeout_problem` in `GatewayDeadlines`). Prompt size is estimated as serialized
+bytes/2; a prompt over `context_window_tokens × ContextBudgetFraction` is refused
+locally as `prompt_over_context_budget` (HTTP 422) with no provider dispatch.
+Reasoning profiles raise the completion budget to the `MaxOutputBudget` floor
+(128000), and all completion budgets are clamped to that ceiling.
+
 ## Status and versioning
 
 `v0.x`, pre-release. The gateway and the library are in use and the run journal's
@@ -1039,21 +1120,20 @@ provider-attempt records before admitting provider work. Blesbok assigns each
 entity its own identifier. Requests preserve the authenticated correlation value;
 standalone traffic remains explicitly unattributed. Provider fallback produces a
 new attempt linked to its predecessor, and transport success is never a review
-verdict. Observed provider input counts are retained on attempts; other typed
-counts and call-level aggregates remain explicitly unknown. Complete provider
-usage evidence remains in the referenced raw capture.
+verdict. Provider-attempt records carry measured `Input`, `Cached`, `Output` and
+`Reasoning` counts and `costUSD` when measured, with unmeasured values remaining
+explicitly unknown; call-level aggregates remain explicitly unknown, and
+cache-write counts stay on the attempt record because the typed schema has no
+such field. Complete provider usage evidence remains in the referenced raw
+capture.
 
-The private raw journal commits typed records before any configured projection.
-The storage-v2 gateway configures no projection, so the journal commit is the
-whole publication and lifecycle admission is derived from it. When a projector
-IS configured, startup or admission refuses uncertain lifecycle publication; a
-failure after provider work returns a lifecycle error without replaying that
-work. Raw evidence remains for explicit replay. New typed publications refuse for
-the lifetime of that process. Reconciliation requires releasing the run lock after
-exit and explicitly replaying the retained journal; it does not resume the old
-process. A gateway with unresolved calls cannot declare successful shutdown.
-Ordinary diagnostic capture keeps its existing visible projection-gap behavior
-only in a projected run.
+The private raw journal commits typed records before any consumed projection;
+the storage-v2 gateway configures no projection, so the journal commit is the
+whole publication and lifecycle admission is derived from it. There is no
+projector configuration and no replay command. New typed publications refuse for
+the lifetime of that process; a failure after provider work returns a lifecycle
+error without replaying that work, and raw evidence remains in the journal. A
+gateway with unresolved calls cannot declare successful shutdown.
 
 Before response commitment, a lifecycle publication failure returns HTTP 500
 with code `lifecycle_publication_incomplete`, the constant message
@@ -1072,19 +1152,16 @@ visible dropped-record counter; it cannot restore admission or change a failure
 into success. Legacy projection capacity is governed by available storage and the
 bounded per-record, per-collection and per-attempt controls described above.
 
-Legacy replay validates every typed transition and its contiguous writer sequence
-before publishing any collection. Lifecycle metadata uses the shared schema and cannot
-be supplied through generic capture admission. Metadata requiring redaction is
-refused before persistence so opaque identifiers cannot silently change. The
-lifecycle writer validates each transition and its bounded dependency closure
-through the shared replay contract; unrelated completed calls do not multiply
-per-write validation work. Typed lifecycle and compact diagnostic rows share
-the same continuous writer sequence without an aggregate lifetime quota. Each
-model call still has at most 64 attempts, and per-record, reference, payload and
-response-stream bounds remain enforced. A publication or storage failure stays
-visible and cannot be cleared by replay on an existing failed handle. Admission
-adds synchronous journal work, and adds projection work only when a projector is
-configured.
+Lifecycle metadata uses the shared schema and cannot be supplied through generic
+capture admission. Metadata requiring redaction is refused before persistence so
+opaque identifiers cannot silently change. The lifecycle writer validates each
+transition and its bounded dependency closure; unrelated completed calls do not
+multiply per-write validation work. Typed lifecycle and compact diagnostic rows
+share the same continuous writer sequence without an aggregate lifetime quota.
+Each model call still has at most 64 attempts, and per-record, reference, payload
+and response-stream bounds remain enforced. A publication or storage failure
+stays visible on that handle and there is no replay command to clear it.
+Admission adds synchronous journal work and no projection work.
 
 Non-streaming HTTP calls remain active until client write and flush settle;
 short writes and flush failures cannot publish a successful model call. Direct
@@ -1096,11 +1173,9 @@ Set `SASSABY_TEST_BINARY` when running tests to exercise the agent log on a
 disposable real mount and to prove a new journal-only run leaves that mount
 untouched. Startup needs no mount when no agent log is configured.
 
-Legacy projection references use the schema's opaque machine identity, while raw
-run directories retain their existing hostname/date/run layout. The source
+Raw run directories retain their existing hostname/date/run layout. The source
 machine ID is never persisted. New capture envelopes retain the opaque host ID
-so replay preserves the originating host instead of substituting the machine
-performing replay. An envelope lacking this identity is refused by verification;
+for provenance. An envelope lacking this identity is refused by verification;
 its retained raw files are not rewritten or deleted.
 
 ## License
