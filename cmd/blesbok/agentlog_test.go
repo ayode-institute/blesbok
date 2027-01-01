@@ -1564,3 +1564,126 @@ func TestAgentLogQueueRequiredRefusalIsAFatalClaimRefusal(t *testing.T) {
 		}
 	}
 }
+
+// Semantic progress is completed turns and completed tools only. Stream frames,
+// heartbeats and tool starts must not move progressSeq or lastProgressAt, while
+// lastActivityAt carries stream activity and open tool state for diagnosis.
+func TestAgentLogSemanticProgressSeparatesStreamAndToolProgress(t *testing.T) {
+	options, store := agentLogFixture(t)
+	logDir := t.TempDir()
+	options.logDir = logDir
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Stop("test", 0)
+	clock := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	log.now = func() time.Time { return clock }
+	log.startedAt = clock
+	log.lastGrowth = clock
+	log.lastProgress = clock
+	log.procRoot = t.TempDir()
+	if err := os.Mkdir(filepath.Join(log.procRoot, "4242"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	log.SetFrameGate(func(modelrouter.FrameIdentity, modelrouter.DeltaCounts) bool { return true },
+		func() uint64 { return 17 })
+
+	// Stream activity alone is not semantic progress.
+	clock = clock.Add(5 * time.Minute)
+	log.ObserveFrame(modelrouter.FrameIdentity{RequestID: "req-1", Ordinal: 1}, modelrouter.DeltaCounts{Content: 40})
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row := leafRows(t, log.leaf, "liveness")
+	last := row[len(row)-1]
+	if got := rowInt(t, last, "progressSeq"); got != 0 {
+		t.Fatalf("stream frames moved progressSeq to %d", got)
+	}
+	if got := rowString(t, last, "lastProgressAt"); got != "2026-12-06T12:00:00Z" {
+		t.Fatalf("stream frames moved lastProgressAt to %q", got)
+	}
+	if got := rowString(t, last, "lastActivityAt"); !strings.HasPrefix(got, "2026-12-06T12:05:00") {
+		t.Fatalf("stream activity was not recorded separately: %q", got)
+	}
+	if got := rowInt(t, last, "streamSeq"); got != 17 {
+		t.Fatalf("streamSeq = %d, want 17", got)
+	}
+
+	toolsPath := filepath.Join(logDir, "tools.jsonl")
+	appendTool := func(ts, phase, callID, tool string) {
+		t.Helper()
+		line := fmt.Sprintf(`{"ts":%q,"tool":%q,"phase":%q,"callId":%q,"instance":"instance-fixture"}`+"\n", ts, tool, phase, callID)
+		file, err := os.OpenFile(toolsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString(line); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A tool start is an open call, never progress.
+	appendTool(clock.Add(time.Minute).Format(time.RFC3339Nano), "start", "c1", "shell")
+	clock = clock.Add(time.Minute)
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row = leafRows(t, log.leaf, "liveness")
+	last = row[len(row)-1]
+	if got := rowString(t, last, "openTool"); got != "shell" {
+		t.Fatalf("openTool = %q, want shell", got)
+	}
+	if got := rowInt(t, last, "progressSeq"); got != 0 {
+		t.Fatalf("tool start moved progressSeq to %d", got)
+	}
+	// Completing the tool is progress and clears the open call.
+	appendTool(clock.Format(time.RFC3339Nano), "end", "c1", "shell")
+	clock = clock.Add(time.Second)
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row = leafRows(t, log.leaf, "liveness")
+	last = row[len(row)-1]
+	if got := rowInt(t, last, "progressSeq"); got != 1 {
+		t.Fatalf("tool end progressSeq = %d, want 1", got)
+	}
+	if got := rowString(t, last, "lastProgressKind"); got != "tool.completed" {
+		t.Fatalf("lastProgressKind = %q", got)
+	}
+	if _, present := last["openTool"]; present {
+		t.Fatalf("ended tool is still reported open: %s", last["openTool"])
+	}
+	var since map[string]json.RawMessage
+	if err := json.Unmarshal(last["sinceStart"], &since); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(since["endedToolCalls"]); got != "1" {
+		t.Fatalf("endedToolCalls = %s, want 1", got)
+	}
+
+	// A completed turn is semantic progress; a fallback attempt is not.
+	ended := clock.Format(time.RFC3339Nano)
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-1", Provider: "openrouter", Model: "m",
+		Outcome: "success", StartedAt: clock.Add(-time.Minute).Format(time.RFC3339Nano), EndedAt: ended, Terminal: "stop"})
+	log.Attempt(modelrouter.AttemptRecord{RequestID: "req-2", Provider: "openrouter", Model: "m",
+		Outcome: "fallback", StartedAt: ended, EndedAt: ended, Terminal: "stop"})
+	clock = clock.Add(time.Second)
+	if err := log.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	row = leafRows(t, log.leaf, "liveness")
+	last = row[len(row)-1]
+	if got := rowInt(t, last, "progressSeq"); got != 2 {
+		t.Fatalf("turn completion progressSeq = %d, want 2", got)
+	}
+	if got := rowString(t, last, "lastProgressKind"); got != "turn.completed" {
+		t.Fatalf("turn kind = %q", got)
+	}
+	if got := rowString(t, last, "lastProgressAt"); !strings.HasPrefix(got, ended[:19]) {
+		t.Fatalf("turn progress time = %q, want %q", got, ended)
+	}
+}
