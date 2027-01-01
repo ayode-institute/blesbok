@@ -244,14 +244,22 @@ type agentLog struct {
 	// It is read once at startup and never changes.
 	parent modelrouter.ProducerIdentity
 
-	mu         sync.Mutex
-	windows    map[string]*deltaWindow
-	chars      runstore.ClassChars
-	frames     int64
-	state      string
-	lastGrowth time.Time
-	startedAt  time.Time
-	turns      int
+	mu      sync.Mutex
+	windows map[string]*deltaWindow
+	chars   runstore.ClassChars
+	frames  int64
+	state   string
+	// lastGrowth is stream activity: every provider frame with output, including
+	// argument deltas. It drives the stream-silence verdict only. lastProgress is
+	// semantic actual progress: completed assistant turns and completed tool
+	// calls. Heartbeats, starts and raw stream deltas never move it.
+	lastGrowth         time.Time
+	lastProgress       time.Time
+	progressSeq        uint64
+	lastProgressKind   string
+	lastProgressDetail string
+	startedAt          time.Time
+	turns              int
 	// modelCalls counts every provider attempt; turns counts the attempts that
 	// concluded a turn rather than falling through to another provider.
 	modelCalls  int
@@ -319,9 +327,16 @@ type agentLog struct {
 	pausedAt time.Time
 
 	failures atomic.Int64
-	// endedToolCalls is nil until a tool-lifecycle feed exists. The verdict never
-	// depends on it (D3), so its absence is stated, never zero-filled.
-	endedToolCalls *int
+	// Tool-lifecycle feed state. endedToolCalls is absent (no pointer) until a
+	// feed file is actually readable, so its absence is stated, never
+	// zero-filled. The feed is Klipspringer's append-only tools.jsonl; Blesbok
+	// reads it for semantic progress only and never needs to own the tool run.
+	toolPath     string
+	toolOffset   int64
+	toolPartial  string
+	toolFeedSeen bool
+	toolEnded    int
+	toolOpen     map[string]toolFeedCall
 
 	stopOnce sync.Once
 	stop     chan struct{}
@@ -363,6 +378,7 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		turnStarted: map[string]time.Time{},
 		state:       "starting",
 		startedAt:   time.Now(),
+		toolOpen:    map[string]toolFeedCall{},
 		liveKey:     liveKey,
 		stop:        make(chan struct{}),
 		sample:      make(chan struct{}, 1),
@@ -382,6 +398,12 @@ func openAgentLog(store *runstore.Store, options agentLogOptions) (*agentLog, er
 		log.parent = parent
 	}
 	log.lastGrowth = log.startedAt
+	log.lastProgress = log.startedAt
+	if strings.TrimSpace(options.logDir) != "" {
+		log.toolPath = filepath.Join(options.logDir, "tools.jsonl")
+	} else if strings.TrimSpace(options.leaf) != "" {
+		log.toolPath = filepath.Join(options.leaf, "@tools")
+	}
 	if project == "" {
 		return nil, fmt.Errorf("%w: leaf %q names no project", runstore.ErrAgentLogRow, options.leaf)
 	}
@@ -999,6 +1021,11 @@ func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	l.modelCalls++
 	if completed {
 		l.turns++
+		at := now
+		if ended, err := time.Parse(time.RFC3339Nano, record.EndedAt); err == nil && !ended.IsZero() {
+			at = ended
+		}
+		l.markProgressLocked(at, "turn.completed", record.RequestID)
 	}
 	if _, present := l.turnStarted[record.RequestID]; !present {
 		if started, err := time.Parse(time.RFC3339Nano, record.StartedAt); err == nil {
@@ -1182,6 +1209,10 @@ func (l *agentLog) Resume() {
 			if l.lastGrowth.After(now) {
 				l.lastGrowth = now
 			}
+			l.lastProgress = l.lastProgress.Add(pausedFor)
+			if l.lastProgress.After(now) {
+				l.lastProgress = now
+			}
 		}
 		l.paused = false
 		l.pausedAt = time.Time{}
@@ -1206,8 +1237,10 @@ type agentStatus struct {
 func (l *agentLog) Status() agentStatus {
 	now := l.now()
 	alive := l.processAlive()
+	l.refreshToolFeed(now)
 	l.mu.Lock()
 	idle := l.idleLocked(now)
+	semanticIdle := l.semanticIdleLocked(now)
 	state := l.state
 	if !alive {
 		state = "idle"
@@ -1215,9 +1248,9 @@ func (l *agentLog) Status() agentStatus {
 		state = "paused"
 	}
 	verdict := verdictFor(alive, state, idle, l.options.idleTimeout)
-	var sequence uint64
+	var streamSeq uint64
 	if l.progressSource != nil {
-		sequence = l.progressSource()
+		streamSeq = l.progressSource()
 	}
 	activeRequests := 0
 	if l.activeSource != nil {
@@ -1226,10 +1259,12 @@ func (l *agentLog) Status() agentStatus {
 	snapshot := runstore.SinceStart{
 		ReasoningChars: l.chars.Reasoning, ContentChars: l.chars.Content,
 		ToolArgChars: l.chars.ToolArgs, Frames: l.frames,
-		EndedToolCalls: l.endedToolCalls, Turns: l.turns,
+		EndedToolCalls: l.endedToolCallsLocked(), Turns: l.turns,
 	}
 	pid := l.pid
-	lastGrowth := l.lastGrowth
+	lastGrowth, lastProgress := l.lastGrowth, l.lastProgress
+	progressSeq, kind, detail := l.progressSeq, l.lastProgressKind, l.lastProgressDetail
+	openTool, openStarted := l.openToolLocked()
 	sessionID := l.sessionID
 	paused := l.paused && alive && l.state != "stopping"
 	var model *runstore.ModelRef
@@ -1245,18 +1280,25 @@ func (l *agentLog) Status() agentStatus {
 	l.mu.Unlock()
 	return agentStatus{
 		LivenessRow: runstore.LivenessRow{
-			RowHeader:      l.header(now),
-			PID:            pid,
-			SessionID:      sessionID,
-			State:          state,
-			Verdict:        verdict,
-			ProgressSeq:    sequence,
-			LastProgressAt: lastGrowth.UTC().Format(time.RFC3339Nano),
-			SinceStart:     snapshot,
-			Message:        message,
-			Model:          model,
-			IdleMs:         idle.Milliseconds(),
-			LogFailures:    l.failures.Load(),
+			RowHeader:          l.header(now),
+			PID:                pid,
+			SessionID:          sessionID,
+			State:              state,
+			Verdict:            verdict,
+			ProgressSeq:        progressSeq,
+			LastProgressAt:     lastProgress.UTC().Format(time.RFC3339Nano),
+			LastProgressKind:   kind,
+			LastProgressDetail: detail,
+			LastActivityAt:     lastGrowth.UTC().Format(time.RFC3339Nano),
+			StreamSeq:          streamSeq,
+			OpenTool:           openTool,
+			OpenToolStartedAt:  formatOptionalInstant(openStarted),
+			SinceStart:         snapshot,
+			Message:            message,
+			Model:              model,
+			IdleMs:             idle.Milliseconds(),
+			SemanticIdleMs:     semanticIdle.Milliseconds(),
+			LogFailures:        l.failures.Load(),
 		},
 		Alive: alive, Paused: paused, ActiveRequests: activeRequests,
 	}
@@ -1428,8 +1470,10 @@ func processParent(procRoot string, pid int) (int, error) {
 func (l *agentLog) Sample() error {
 	now := l.now()
 	alive := l.processAlive()
+	l.refreshToolFeed(now)
 	l.mu.Lock()
 	idle := l.idleLocked(now)
+	semanticIdle := l.semanticIdleLocked(now)
 	// The observer's state is PRESERVED: it is the only place that knows whether
 	// the growth was model prose (`thinking`) or tool arguments (`tool_input`).
 	// Sampling overrides it only for the facts it owns: silence and death. A
@@ -1453,17 +1497,19 @@ func (l *agentLog) Sample() error {
 		displayState = "paused"
 	}
 	verdict := verdictFor(alive, displayState, idle, l.options.idleTimeout)
-	var sequence uint64
+	var streamSeq uint64
 	if l.progressSource != nil {
-		sequence = l.progressSource()
+		streamSeq = l.progressSource()
 	}
 	snapshot := runstore.SinceStart{
 		ReasoningChars: l.chars.Reasoning, ContentChars: l.chars.Content,
 		ToolArgChars: l.chars.ToolArgs, Frames: l.frames,
-		EndedToolCalls: l.endedToolCalls, Turns: l.turns,
+		EndedToolCalls: l.endedToolCallsLocked(), Turns: l.turns,
 	}
 	pid := l.pid
-	lastGrowth := l.lastGrowth
+	lastGrowth, lastProgress := l.lastGrowth, l.lastProgress
+	progressSeq, kind, detail := l.progressSeq, l.lastProgressKind, l.lastProgressDetail
+	openTool, openStarted := l.openToolLocked()
 	sessionID := l.sessionID
 	var model *runstore.ModelRef
 	if l.model != nil {
@@ -1477,24 +1523,187 @@ func (l *agentLog) Sample() error {
 	}
 	l.mu.Unlock()
 	row := runstore.LivenessRow{
-		RowHeader:      l.header(now),
-		PID:            pid,
-		SessionID:      sessionID,
-		State:          displayState,
-		Verdict:        verdict,
-		ProgressSeq:    sequence,
-		LastProgressAt: lastGrowth.UTC().Format(time.RFC3339Nano),
-		SinceStart:     snapshot,
-		Message:        message,
-		Model:          model,
-		IdleMs:         idle.Milliseconds(),
-		LogFailures:    l.failures.Load(),
+		RowHeader:          l.header(now),
+		PID:                pid,
+		SessionID:          sessionID,
+		State:              displayState,
+		Verdict:            verdict,
+		ProgressSeq:        progressSeq,
+		LastProgressAt:     lastProgress.UTC().Format(time.RFC3339Nano),
+		LastProgressKind:   kind,
+		LastProgressDetail: detail,
+		LastActivityAt:     lastGrowth.UTC().Format(time.RFC3339Nano),
+		StreamSeq:          streamSeq,
+		OpenTool:           openTool,
+		OpenToolStartedAt:  formatOptionalInstant(openStarted),
+		SinceStart:         snapshot,
+		Message:            message,
+		Model:              model,
+		IdleMs:             idle.Milliseconds(),
+		SemanticIdleMs:     semanticIdle.Milliseconds(),
+		LogFailures:        l.failures.Load(),
 	}
 	if err := row.Validate(); err != nil {
 		l.recordFailure()
 		return err
 	}
 	return l.emit("liveness", row)
+}
+
+// markProgressLocked records one SEMANTIC progress event. Heartbeats, stream
+// deltas and call starts must never call it. The caller holds l.mu.
+func (l *agentLog) markProgressLocked(at time.Time, kind, detail string) {
+	if at.IsZero() {
+		at = l.now()
+	}
+	l.progressSeq++
+	if l.lastProgress.IsZero() || at.After(l.lastProgress) {
+		l.lastProgress = at
+	}
+	l.lastProgressKind = kind
+	l.lastProgressDetail = detail
+}
+
+// semanticIdleLocked measures silence since the last semantic progress event.
+func (l *agentLog) semanticIdleLocked(now time.Time) time.Duration {
+	if l.paused {
+		return 0
+	}
+	if l.lastProgress.IsZero() {
+		return 0
+	}
+	idle := now.Sub(l.lastProgress)
+	if idle < 0 {
+		return 0
+	}
+	return idle
+}
+
+// endedToolCallsLocked returns a fresh copy of the completed-tool counter only
+// after the tool feed has actually been observed. The verdict never depends on
+// it; its absence is stated rather than zero-filled.
+func (l *agentLog) endedToolCallsLocked() *int {
+	if !l.toolFeedSeen {
+		return nil
+	}
+	value := l.toolEnded
+	return &value
+}
+
+// openToolLocked names the newest still-open tool call, if any.
+func (l *agentLog) openToolLocked() (string, time.Time) {
+	var tool string
+	var started time.Time
+	for _, call := range l.toolOpen {
+		if call.Tool == "" && call.Started.IsZero() {
+			continue
+		}
+		if started.IsZero() || call.Started.After(started) {
+			tool, started = call.Tool, call.Started
+		}
+	}
+	return tool, started
+}
+
+func formatOptionalInstant(at time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	return at.UTC().Format(time.RFC3339Nano)
+}
+
+type toolFeedCall struct {
+	Tool    string
+	Started time.Time
+}
+
+// refreshToolFeed incrementally reads Klipspringer's append-only tool feed and
+// converts completed tool calls into semantic progress. A missing feed is not an
+// error; an unreadable or malformed line is skipped so telemetry never breaks
+// inference.
+func (l *agentLog) refreshToolFeed(now time.Time) {
+	if strings.TrimSpace(l.toolPath) == "" {
+		return
+	}
+	file, err := os.Open(l.toolPath)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return
+	}
+	l.mu.Lock()
+	offset := l.toolOffset
+	if info.Size() < offset {
+		offset = 0
+		l.toolPartial = ""
+	}
+	l.mu.Unlock()
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(file, 4<<20))
+	if err != nil || len(body) == 0 {
+		return
+	}
+	l.mu.Lock()
+	l.toolOffset = offset + int64(len(body))
+	l.toolFeedSeen = true
+	text := l.toolPartial + string(body)
+	lines := strings.Split(text, "\n")
+	l.toolPartial = lines[len(lines)-1]
+	l.mu.Unlock()
+	for _, raw := range lines[:len(lines)-1] {
+		l.observeToolFeedLine(strings.TrimSpace(raw), now)
+	}
+}
+
+func (l *agentLog) observeToolFeedLine(line string, now time.Time) {
+	if line == "" || strings.HasPrefix(line, "{") == false {
+		return
+	}
+	var row struct {
+		Instance string `json:"instance"`
+		CallID   string `json:"callId"`
+		Tool     string `json:"tool"`
+		Phase    string `json:"phase"`
+		TS       string `json:"ts"`
+	}
+	if json.Unmarshal([]byte(line), &row) != nil || strings.TrimSpace(row.CallID) == "" {
+		return
+	}
+	if row.Instance != "" && l.options.instance != "" && row.Instance != l.options.instance {
+		return
+	}
+	var at time.Time
+	if parsed, err := time.Parse(time.RFC3339Nano, row.TS); err == nil {
+		at = parsed
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch row.Phase {
+	case "start", "input":
+		call := l.toolOpen[row.CallID]
+		if call.Tool == "" {
+			call.Tool = row.Tool
+		}
+		if call.Started.IsZero() && !at.IsZero() {
+			call.Started = at
+		}
+		if call.Started.IsZero() {
+			call.Started = now
+		}
+		l.toolOpen[row.CallID] = call
+	case "end":
+		delete(l.toolOpen, row.CallID)
+		l.toolEnded++
+		if row.Tool == "" {
+			row.Tool = "tool"
+		}
+		l.markProgressLocked(at, "tool.completed", row.Tool)
+	}
 }
 
 // SetFrameGate installs the gateway's frame-identity gate and the reader for its

@@ -814,7 +814,7 @@ and provider telemetry streams to the issue tree. Pass all three flags:
 | Destination | Rows |
 |---|---|
 | `<leaf>/@session` (Sassaby) | `ready` (leaf, `readyFile`, `sassabyRoot`, `collections`, `storage`, `liveLink`, instruction digest, environment variable NAMES, and the pid when the launch supplied it), `bound` (the deferred pid, the native session id and the resolved model, as each becomes known), and `stop` (reason, exit code, wall time, lost writes, and the killed-tree count when the launcher reports it) |
-| `<state-dir>/liveness.json` | ONE JSON object: state, verdict, `sessionId`, `progressSeq`, `lastProgressAt`, `sinceStart` counters (including ended tool calls and turns), `message` (the message-level view of the newest provider request), `model` (the resolved provider/model/effort), idle milliseconds, lost writes |
+| `<state-dir>/liveness.json` | ONE JSON object: state, stream-silence verdict, `progressSeq` (completed turns and completed tool calls), `lastProgressAt` (semantic), `lastProgressKind`/`lastProgressDetail`, `lastActivityAt` (model stream), `streamSeq`, `openTool`/`openToolStartedAt`, `sinceStart` counters (including ended tool calls and turns), `message`, `model`, `idleMs` (stream) + `semanticIdleMs`, lost writes |
 | `<log-dir>/provider.jsonl` | `attempt` (route, model, profile, effort, and the measured prompt token count when reported), `delta` (5 s windows: class, frames, characters, cumulative), `finish` (per-class characters and the provider's own terminal frame) |
 | `<leaf>/@summary` (Sassaby) | the completion totals at each completed turn: `turns`, `modelCalls`, `toolCalls` when a feed exists, the longest turn, the longest gap between progress changes, cumulative `tokenUsage` prompt/cached/completion/reasoning counts when reported, the sum of provider-reported charges as canonical decimal `costUSD`, and `unpriced` groups (provider, model, prompt, cached, completion) for measured attempts that reported no charge |
 | `<log-dir>/summary.jsonl` | a telemetry copy of the same completion rows when `-log-dir` is set |
@@ -877,9 +877,13 @@ request actually carried — assistant messages as `turns`, the serialized array
 as `bytes`, and its content parts attributed to `reasoning`, `tool` or `text`.
 It is the gateway's message-level view, not a re-read of the agent's own store. A state change is
 published immediately and a tick publishes at least every 10 s, so a watchdog
-never waits a cadence to see the agent start working. `endedToolCalls` stays
-ABSENT until a tool-lifecycle feed exists: its absence is stated, never
-zero-filled, and the verdict never depends on it. The idle timeout is
+never waits a cadence to see the agent start working. Semantic progress counts
+only completed assistant turns and completed tool calls (read from the
+Klipspringer `tools.jsonl` feed when present); stream deltas and heartbeats
+remain separately visible in `lastActivityAt`/`streamSeq`, and tool starts only
+populate `openTool`/`openToolStartedAt`. `endedToolCalls` stays ABSENT until a
+tool-lifecycle feed exists: its absence is stated, never zero-filled, and the
+stream-silence verdict never depends on it. The stream idle timeout is
 `-agent-idle-timeout` (default 90 m); it does not apply while the launcher has
 paused the agent through `/v1/agent/pause`.
 

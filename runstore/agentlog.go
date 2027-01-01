@@ -660,17 +660,29 @@ type MessageSnapshot struct {
 // has seen them.
 type LivenessRow struct {
 	RowHeader
-	PID            int              `json:"pid,omitempty"`
-	SessionID      string           `json:"sessionId,omitempty"`
-	State          string           `json:"state"`
-	Verdict        string           `json:"verdict"`
-	ProgressSeq    uint64           `json:"progressSeq"`
-	LastProgressAt string           `json:"lastProgressAt"`
-	SinceStart     SinceStart       `json:"sinceStart"`
-	Message        *MessageSnapshot `json:"message,omitempty"`
-	Model          *ModelRef        `json:"model,omitempty"`
-	IdleMs         int64            `json:"idleMs"`
-	LogFailures    int64            `json:"logFailures"`
+	PID       int    `json:"pid,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+	State     string `json:"state"`
+	Verdict   string `json:"verdict"`
+	// ProgressSeq counts SEMANTIC progress events (completed assistant turns and
+	// completed tool calls), never stream deltas or heartbeats. LastProgressAt is
+	// the instant of the newest such event; LastActivityAt is the newest model
+	// stream activity, kept separate so an analyst can tell a busy stream from
+	// real progress.
+	ProgressSeq        uint64           `json:"progressSeq"`
+	LastProgressAt     string           `json:"lastProgressAt"`
+	LastProgressKind   string           `json:"lastProgressKind,omitempty"`
+	LastProgressDetail string           `json:"lastProgressDetail,omitempty"`
+	LastActivityAt     string           `json:"lastActivityAt,omitempty"`
+	StreamSeq          uint64           `json:"streamSeq,omitempty"`
+	OpenTool           string           `json:"openTool,omitempty"`
+	OpenToolStartedAt  string           `json:"openToolStartedAt,omitempty"`
+	SinceStart         SinceStart       `json:"sinceStart"`
+	Message            *MessageSnapshot `json:"message,omitempty"`
+	Model              *ModelRef        `json:"model,omitempty"`
+	IdleMs             int64            `json:"idleMs"`
+	SemanticIdleMs     int64            `json:"semanticIdleMs,omitempty"`
+	LogFailures        int64            `json:"logFailures"`
 }
 
 // StorageRef is the ready row's statement of where the run's evidence lives.
@@ -912,6 +924,19 @@ func (row LivenessRow) Validate() error {
 	}
 	if _, err := time.Parse(time.RFC3339Nano, row.LastProgressAt); err != nil {
 		return fmt.Errorf("%w: liveness last progress %q is not RFC 3339", ErrAgentLogRow, row.LastProgressAt)
+	}
+	for _, field := range []struct{ name, value string }{
+		{"lastActivityAt", row.LastActivityAt}, {"openToolStartedAt", row.OpenToolStartedAt},
+	} {
+		if field.value == "" {
+			continue
+		}
+		if _, err := time.Parse(time.RFC3339Nano, field.value); err != nil {
+			return fmt.Errorf("%w: liveness %s %q is not RFC 3339", ErrAgentLogRow, field.name, field.value)
+		}
+	}
+	if row.SemanticIdleMs < 0 {
+		return fmt.Errorf("%w: liveness semantic idle must not be negative", ErrAgentLogRow)
 	}
 	if row.SinceStart.EndedToolCalls != nil && *row.SinceStart.EndedToolCalls < 0 {
 		return fmt.Errorf("%w: liveness row has a negative ended tool calls", ErrAgentLogRow)
