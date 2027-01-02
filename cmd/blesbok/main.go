@@ -357,7 +357,11 @@ func serve(options serveOptions) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if options.parentPID > 0 {
-		go watchParent(ctx, stop, options.parentPID)
+		parent, err := modelrouter.ReadProducerIdentity("", options.parentPID)
+		if err != nil {
+			return fmt.Errorf("parent %d identity: %w", options.parentPID, err)
+		}
+		go watchParent(ctx, stop, parent)
 	}
 	return serveHTTP(ctx, options)
 }
@@ -593,6 +597,12 @@ func serveHTTP(ctx context.Context, options serveOptions) (serveErr error) {
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
+		// Release the agent-log claim as part of teardown: the next step starts
+		// as soon as this gateway exits its body, and it must not wait behind
+		// HTTP drain for this instance's issue-scoped lock.
+		if agent != nil {
+			go agent.Stop("shutdown", 0)
+		}
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(shutdown); err != nil {
@@ -742,23 +752,61 @@ func processStartTicks(pid int) (string, error) {
 	return fields[19], nil
 }
 
-// watchParent exits the gateway when its launcher disappears, so an orphaned
-// gateway can never hold a loopback port forever.
-func watchParent(ctx context.Context, stop context.CancelFunc, parentPID int) {
-	ticker := time.NewTicker(2 * time.Second)
+// watchParent exits the gateway when the launcher process it was started with
+// disappears or its PID is reused, so an orphaned gateway can never hold a
+// loopback port or renew the issue's agent-log claim forever.
+func watchParent(ctx context.Context, stop context.CancelFunc, parent modelrouter.ProducerIdentity) {
+	watchParentEvery(ctx, stop, parent, "/proc", 2*time.Second)
+}
+
+func watchParentEvery(ctx context.Context, stop context.CancelFunc, parent modelrouter.ProducerIdentity, procRoot string, interval time.Duration) {
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := syscall.Kill(parentPID, 0); err != nil {
-				fmt.Fprintf(os.Stderr, "modelrouter: parent %d is gone; shutting down\n", parentPID)
+			if parentGone(procRoot, parent) {
+				fmt.Fprintf(os.Stderr, "modelrouter: parent %d is gone or replaced; shutting down\n", parent.PID)
 				stop()
 				return
 			}
 		}
 	}
+}
+
+// parentGone compares the live process with the identity captured at startup.
+// A vanished, recycled (different start ticks or boot id), zombie or unreadable
+// parent is gone; PID existence alone is not evidence that the launcher lives.
+func parentGone(procRoot string, parent modelrouter.ProducerIdentity) bool {
+	if parent.PID <= 0 {
+		return false
+	}
+	current, err := modelrouter.ReadProducerIdentity(procRoot, parent.PID)
+	if err != nil {
+		return true
+	}
+	if current.StartTicks != parent.StartTicks || current.BootID != parent.BootID {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(parent.PID), "stat"))
+	if err != nil {
+		return true
+	}
+	text := string(data)
+	end := strings.LastIndex(text, ")")
+	if end < 0 || end+2 >= len(text) {
+		return true
+	}
+	switch text[end+2] {
+	case 'Z', 'X', 'x':
+		return true
+	}
+	return false
 }
 
 func isLoopbackHost(host string) bool {

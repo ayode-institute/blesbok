@@ -319,6 +319,14 @@ type agentLog struct {
 	// started says the cadence goroutine is running, so Stop knows whether there
 	// is a goroutine to drain before it publishes the stop row.
 	started bool
+	// stopping says Stop began teardown; its rows use cached claim admission so
+	// a slow registry Verify cannot delay the claim release.
+	stopping bool
+	// closed says Stop finished publishing and released the claim. A stopped
+	// writer refuses every later write even after its claim id is cleared, so a
+	// draining request cannot publish beside a successor that already reclaimed
+	// the issue's slot.
+	closed bool
 	// paused is the launcher's deliberate pause of the agent. While paused the
 	// instance is reported as state/verdict "paused" for as long as the process
 	// is alive, regardless of idle timeout; resume excludes the paused interval
@@ -548,11 +556,18 @@ func (l *agentLog) ready() error {
 func (l *agentLog) emit(collection string, row any) error {
 	// Admission comes first: a broken lock refuses every later write, including
 	// the journal row below. This is the check that makes the lock real. The
-	// storage-v2 liveness snapshot is local state on the 10 s cadence, so it
-	// uses the cached claim state rather than a registry Verify that can block
-	// its publication; a lost claim still refuses it.
+	// storage-v2 liveness snapshot and the teardown rows emitted while stopping
+	// are local state, so they use the cached claim state rather than a registry
+	// Verify that can delay the claim release; a lost claim still refuses them.
+	l.mu.Lock()
+	closed, stopping := l.closed, l.stopping
+	l.mu.Unlock()
+	if closed {
+		l.recordFailure()
+		return errAgentLogStopped
+	}
 	admission := l.verifyClaim
-	if collection == "liveness" && l.options.stateDir != "" {
+	if stopping || (collection == "liveness" && l.options.stateDir != "") {
 		admission = l.localClaimAdmission
 	}
 	if err := admission(); err != nil {
@@ -817,6 +832,12 @@ func encodedJSON(value any) []byte {
 
 // ObserveFrame is the router's delta observer: one call per completed SSE event.
 func (l *agentLog) ObserveFrame(identity modelrouter.FrameIdentity, counts modelrouter.DeltaCounts) {
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	if closed {
+		return
+	}
 	now := l.now()
 	// The gate is installed once, before the listener exists, but it is read here
 	// under the same lock it is written with: stream readers run concurrently with
@@ -957,6 +978,12 @@ func dominantClass(window deltaWindow) (string, int64) {
 // the attempt row and the finish row for that attempt.
 func (l *agentLog) Attempt(record modelrouter.AttemptRecord) {
 	if record.RequestID == "" {
+		return
+	}
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	if closed {
 		return
 	}
 	now := l.now()
@@ -1481,7 +1508,9 @@ func (l *agentLog) Sample() error {
 	// the published row reports `paused` while the process is alive.
 	state := l.state
 	if !alive {
-		state = "idle"
+		if state != "stopping" {
+			state = "idle"
+		}
 	} else if state != "stopping" {
 		if l.paused {
 			// Keep the internal pre-pause state; the published state is paused.
@@ -1779,6 +1808,10 @@ type claimClient interface {
 // errAgentLogClaimLost is the write refusal after the lock was broken.
 var errAgentLogClaimLost = errors.New("agent-log: the lock was broken; refusing to write")
 
+// errAgentLogStopped is the write refusal after the instance stopped and
+// released its claim; a draining handler must not publish beside a successor.
+var errAgentLogStopped = errors.New("agent-log: the instance is stopped; refusing to write")
+
 // openClaimClient opens the agent-log lock store at
 // <sassaby-root>/agentlog-fleet. It is deliberately separate from the route's
 // <sassaby-root>/fleet store: a lock row is not a lease row, and every fleet
@@ -1818,7 +1851,7 @@ func (l *agentLog) claimResource() string {
 func (l *agentLog) claimLock() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	request := kudu.AcquireRequest{
+	base := kudu.AcquireRequest{
 		Resources: []string{l.claimResource()},
 		Mode:      kudu.ModeLock,
 		Holder: kudu.HolderInput{
@@ -1835,37 +1868,64 @@ func (l *agentLog) claimLock() error {
 		},
 		Purpose: "agent log",
 	}
-	grant, err := l.claim.Acquire(ctx, request)
-	if err != nil && errors.Is(err, kudu.ErrDenied) {
-		// A lock left by a crashed holder is reclaimed only with proof. A live
-		// holder on this host, or one on another host, has no proof here and
-		// stays refused.
-		var denied *kudu.DeniedError
-		if errors.As(err, &denied) {
-			for _, blocker := range denied.Blockers {
-				if blocker.Mode != kudu.ModeLock {
-					continue
-				}
-				evidence, ok := l.reclaimEvidence(blocker.Holder)
-				if !ok {
-					continue
-				}
-				request.Reclaim = &kudu.Reclaim{LeaseID: blocker.LeaseID, Evidence: evidence}
-				grant, err = l.claim.Acquire(ctx, request)
-				break
+	var lastErr error
+	// A dead holder is reclaimed with proof; a reclaim can race the holder's own
+	// release, leaving no suspect lock for the next attempt. Retry a fresh
+	// acquire rather than turning that transient race into a launch refusal.
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				lastErr = ctx.Err()
+				attempt = 3
+				continue
+			case <-time.After(100 * time.Millisecond):
 			}
 		}
-	}
-	if err != nil {
-		if errors.Is(err, kudu.ErrDenied) || errors.Is(err, kudu.ErrQueueRequired) || errors.Is(err, kudu.ErrLockNotSuspect) {
-			return fmt.Errorf("%w: %v", ErrAgentLogClaim, err)
+		request := base
+		grant, err := l.claim.Acquire(ctx, request)
+		if err != nil && errors.Is(err, kudu.ErrDenied) {
+			// A lock left by a crashed holder is reclaimed only with proof. A live
+			// holder on this host, or one on another host, has no proof here and
+			// stays refused.
+			var denied *kudu.DeniedError
+			if errors.As(err, &denied) {
+				for _, blocker := range denied.Blockers {
+					if blocker.Mode != kudu.ModeLock {
+						continue
+					}
+					evidence, ok := l.reclaimEvidence(blocker.Holder)
+					if !ok {
+						continue
+					}
+					request.Reclaim = &kudu.Reclaim{LeaseID: blocker.LeaseID, Evidence: evidence}
+					grant, err = l.claim.Acquire(ctx, request)
+					break
+				}
+			}
 		}
-		return fmt.Errorf("agent-log: claim %s: %w", l.claimResource(), err)
+		if err == nil {
+			l.mu.Lock()
+			l.claimID, l.claimToken = grant.Lease.ID, grant.Token
+			l.mu.Unlock()
+			return nil
+		}
+		lastErr = err
+		// Reclaim-refused / lock-not-suspect mean the blocker changed under us
+		// (usually the dead or draining holder released); retry a fresh acquire.
+		if errors.Is(err, kudu.ErrReclaim) || errors.Is(err, kudu.ErrLockNotSuspect) {
+			continue
+		}
+		break
 	}
-	l.mu.Lock()
-	l.claimID, l.claimToken = grant.Lease.ID, grant.Token
-	l.mu.Unlock()
-	return nil
+	if lastErr != nil {
+		if errors.Is(lastErr, kudu.ErrDenied) || errors.Is(lastErr, kudu.ErrQueueRequired) ||
+			errors.Is(lastErr, kudu.ErrLockNotSuspect) || errors.Is(lastErr, kudu.ErrReclaim) {
+			return fmt.Errorf("%w: %v", ErrAgentLogClaim, lastErr)
+		}
+		return fmt.Errorf("agent-log: claim %s: %w", l.claimResource(), lastErr)
+	}
+	return fmt.Errorf("agent-log: claim %s: refused", l.claimResource())
 }
 
 // reclaimEvidence is the proof this host can offer for a dead holder: a changed
@@ -2022,6 +2082,9 @@ func (l *agentLog) releaseClaim() {
 func (l *agentLog) Stop(reason string, exitCode int) {
 	l.stopOnce.Do(func() {
 		close(l.stop)
+		l.mu.Lock()
+		l.stopping = true
+		l.mu.Unlock()
 		// The cadences stop FIRST: a tick that landed after the stop row would
 		// publish the instance as live again.
 		l.mu.Lock()
@@ -2049,6 +2112,9 @@ func (l *agentLog) Stop(reason string, exitCode int) {
 		} else {
 			_ = l.emit("session", row)
 		}
+		l.mu.Lock()
+		l.closed = true
+		l.mu.Unlock()
 		l.releaseClaim()
 	})
 }
