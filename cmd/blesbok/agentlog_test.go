@@ -1687,3 +1687,99 @@ func TestAgentLogSemanticProgressSeparatesStreamAndToolProgress(t *testing.T) {
 		t.Fatalf("turn progress time = %q, want %q", got, ended)
 	}
 }
+
+// Stop is the teardown path: it must release the issue claim even when a
+// registry verification would block, and no later write may occur after release.
+func TestStopReleasesClaimWithoutWaitingForBlockedVerification(t *testing.T) {
+	options, store := storageV2Fixture(t)
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unblock := make(chan struct{})
+	defer close(unblock)
+	log.claim = &blockingVerifyClaim{inner: log.claim, block: unblock}
+
+	done := make(chan struct{})
+	go func() {
+		log.Stop("shutdown", 0)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop blocked on claim verification instead of releasing promptly")
+	}
+	if log.claimID != "" || log.claimHeld() {
+		t.Fatal("Stop did not release the claim")
+	}
+	secondOptions, secondStore := agentLogFixtureFor(t, log)
+	second, err := openAgentLog(secondStore, secondOptions)
+	if err != nil {
+		t.Fatalf("released claim was not replaceable: %v", err)
+	}
+	second.Stop("test", 0)
+	if err := log.Sample(); !errors.Is(err, errAgentLogStopped) {
+		t.Fatalf("write after stop = %v, want stopped refusal", err)
+	}
+}
+
+// retryClaimClient models a dead holder whose reclaim races the holder's own
+// release: the first acquire is denied, the reclaim attempt finds no suspect
+// lock, and a fresh acquire then succeeds.
+type retryClaimClient struct {
+	calls      int
+	deadHolder kudu.Process
+}
+
+func (c *retryClaimClient) Acquire(_ context.Context, req kudu.AcquireRequest) (kudu.Grant, error) {
+	c.calls++
+	if req.Reclaim != nil {
+		return kudu.Grant{}, fmt.Errorf("%w: no longer suspect", kudu.ErrReclaim)
+	}
+	if c.calls == 1 {
+		return kudu.Grant{}, &kudu.DeniedError{Blockers: []kudu.Blocker{{
+			Resource: req.Resources[0], LeaseID: "lse_dead", Mode: kudu.ModeLock,
+			Holder: kudu.Holder{Producer: "blesbok", Process: c.deadHolder},
+		}}}
+	}
+	return kudu.Grant{Lease: kudu.Lease{ID: "lse_live"}, Token: "token_live"}, nil
+}
+func (c *retryClaimClient) Renew(context.Context, kudu.RenewRequest) (kudu.RenewResult, error) {
+	return kudu.RenewResult{}, nil
+}
+func (c *retryClaimClient) Verify(context.Context, kudu.VerifyRequest) (kudu.VerifyResult, error) {
+	return kudu.VerifyResult{Verified: true}, nil
+}
+func (c *retryClaimClient) Release(context.Context, kudu.ReleaseRequest) (kudu.ReleaseResult, error) {
+	return kudu.ReleaseResult{}, nil
+}
+
+func TestClaimLockRetriesAfterReclaimRace(t *testing.T) {
+	options, store := agentLogFixture(t)
+	log, err := openAgentLog(store, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Release the open lock so the retry client can be exercised from a clean state.
+	log.releaseClaim()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := modelrouter.ReadProducerIdentity("", os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &retryClaimClient{
+		deadHolder: kudu.Process{Host: host, PID: 1073741824, BootID: self.BootID, StartTicks: 1},
+	}
+	log.claim = client
+	if err := log.claimLock(); err != nil {
+		t.Fatalf("claimLock after reclaim race = %v", err)
+	}
+	if client.calls < 3 || log.claimID != "lse_live" {
+		t.Fatalf("calls=%d claimID=%q; want retry after reclaim race", client.calls, log.claimID)
+	}
+	log.claimToken = ""
+}
